@@ -5,6 +5,16 @@ import torch.nn as nn
 from tqdm.auto import tqdm
 
 
+def get_current_lr(optimizer) -> float:
+    """
+    Return the learning rate of the first optimizer parameter group.
+
+    In this project, all model parameters use the same learning rate,
+    so reading the first parameter group is sufficient.
+    """
+    return float(optimizer.param_groups[0]["lr"])
+
+
 def run_one_epoch(
     model,
     loader,
@@ -80,10 +90,21 @@ def train_model(
     weight_decay: float,
     device: str = "cpu",
     use_tqdm: bool = True,
+    scheduler_type: str = "plateau",
+    scheduler_monitor: str = "val_loss",
+    scheduler_factor: float = 0.5,
+    scheduler_patience: int = 3,
+    scheduler_threshold: float = 1e-4,
+    scheduler_min_lr: float = 1e-6,
+    best_acc_eps: float = 1e-6,
+    best_loss_eps: float = 1e-6,
 ):
     """
     Train with train_loader, select the best checkpoint by val_loader,
     and evaluate the official test_loader only once after training.
+
+    Learning rate scheduler:
+    ReduceLROnPlateau is used by default and is monitored by validation loss.
     """
     criterion = nn.CrossEntropyLoss()
 
@@ -93,18 +114,57 @@ def train_model(
         weight_decay=weight_decay,
     )
 
+    scheduler_type = scheduler_type.lower().strip() if scheduler_type is not None else "none"
+    scheduler_monitor = scheduler_monitor.lower().strip()
+
+    scheduler = None
+
+    if scheduler_type == "plateau":
+        if scheduler_monitor == "val_acc":
+            scheduler_mode = "max"
+        elif scheduler_monitor == "val_loss":
+            scheduler_mode = "min"
+        else:
+            raise ValueError(
+                f"Unsupported scheduler_monitor: {scheduler_monitor}. "
+                "Use 'val_loss' or 'val_acc'."
+            )
+
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer,
+            mode=scheduler_mode,
+            factor=scheduler_factor,
+            patience=scheduler_patience,
+            threshold=scheduler_threshold,
+            min_lr=scheduler_min_lr,
+        )
+
+    elif scheduler_type in ("none", "off", ""):
+        scheduler = None
+
+    else:
+        raise ValueError(
+            f"Unsupported scheduler_type: {scheduler_type}. "
+            "Current implementation supports only 'plateau' or 'none'."
+        )
+
     history = {
         "train_loss": [],
         "train_acc": [],
         "val_loss": [],
         "val_acc": [],
+        "lr": [],
+        "best_epoch": None,
+        "best_val_acc": None,
+        "best_val_loss": None,
         "final_test_loss": None,
         "final_test_acc": None,
     }
 
-    best_state = None #Model parameter dictionary
+    best_state = None   #Model parameter dictionary
     best_val_acc = -1.0
-    best_epoch = -1 #Record which epoch the best model appeared in.
+    best_val_loss = float("inf")
+    best_epoch = -1     #Record which epoch the best model appeared in.
 
     epoch_range = range(1, num_epochs + 1)
 
@@ -138,13 +198,34 @@ def train_model(
             use_tqdm=use_tqdm,
         )
 
+        # Step the learning rate scheduler after validation.
+        if scheduler is not None:
+            if scheduler_monitor == "val_loss":
+                scheduler.step(val_loss)
+            elif scheduler_monitor == "val_acc":
+                scheduler.step(val_acc)
+
+        current_lr = get_current_lr(optimizer)
+
         history["train_loss"].append(train_loss)
         history["train_acc"].append(train_acc)
         history["val_loss"].append(val_loss)
         history["val_acc"].append(val_acc)
+        history["lr"].append(current_lr)
 
-        if val_acc > best_val_acc:
+
+        # If validation accuracy is almost equal, lower validation loss is better.
+        is_better = (
+            val_acc > best_val_acc + best_acc_eps
+            or (
+                abs(val_acc - best_val_acc) <= best_acc_eps
+                and val_loss < best_val_loss - best_loss_eps
+            )
+        )
+
+        if is_better:
             best_val_acc = val_acc
+            best_val_loss = val_loss
             best_epoch = epoch
             best_state = {
                 k: v.detach().cpu().clone()
@@ -153,21 +234,29 @@ def train_model(
 
         if use_tqdm:
             progress_bar.set_postfix({
+                "lr": f"{current_lr:.2e}",
                 "train_loss": f"{train_loss:.4f}",
                 "train_top1": f"{train_acc:.4f}",
                 "val_loss": f"{val_loss:.4f}",
                 "val_top1": f"{val_acc:.4f}",
                 "best_val_top1": f"{best_val_acc:.4f}",
+                "best_val_loss": f"{best_val_loss:.4f}",
             })
 
         print(
             f"Epoch [{epoch:02d}/{num_epochs}] | "
+            f"lr={current_lr:.2e} | "
             f"train_loss={train_loss:.4f} train_top1={train_acc:.4f} | "
-            f"val_loss={val_loss:.4f} val_top1={val_acc:.4f}"
+            f"val_loss={val_loss:.4f} val_top1={val_acc:.4f} | "
+            f"best_val_top1={best_val_acc:.4f} best_val_loss={best_val_loss:.4f}"
         )
 
     if best_state is not None:
         model.load_state_dict(best_state)
+
+    history["best_epoch"] = best_epoch
+    history["best_val_acc"] = best_val_acc
+    history["best_val_loss"] = best_val_loss
 
     final_test_loss, final_test_acc = run_one_epoch(
         model=model,
@@ -186,6 +275,7 @@ def train_model(
 
     print(
         f"Best validation Top-1 accuracy: {best_val_acc:.4f} "
+        f"with validation loss={best_val_loss:.4f} "
         f"at epoch {best_epoch}"
     )
     print(

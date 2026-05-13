@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import matplotlib.pyplot as plt
 
 
@@ -36,6 +38,8 @@ def plot_training_history(history, save_path=None):
     plt.tight_layout()
 
     if save_path is not None:
+        save_path = Path(save_path)
+        save_path.parent.mkdir(parents=True, exist_ok=True)
         plt.savefig(save_path, dpi=200, bbox_inches="tight")
 
     plt.show()
@@ -58,6 +62,8 @@ def plot_learning_curve(results, save_path=None):
     plt.grid(True, alpha=0.3)
 
     if save_path is not None:
+        save_path = Path(save_path)
+        save_path.parent.mkdir(parents=True, exist_ok=True)
         plt.savefig(save_path, dpi=200, bbox_inches="tight")
 
     plt.show()

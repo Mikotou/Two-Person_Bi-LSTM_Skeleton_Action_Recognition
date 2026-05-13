@@ -4,7 +4,7 @@ from pathlib import Path
 
 import torch
 
-from config import CONFIG, DEVICE, SEED, ensure_output_dirs
+from config import CONFIG, DEVICE, SEED, ensure_output_dirs, get_protocol_output_dir
 from data_utils import (
     load_preprocessed_metadata,
     set_seed,
@@ -33,6 +33,9 @@ def main():
         num_classes,
         protocol,
     ) = load_preprocessed_metadata(CONFIG["dataset_root"])
+
+    output_dir = get_protocol_output_dir(CONFIG["save_dir"], protocol)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     train_indices, val_indices = stratified_train_val_split(
         dataset_obj=dataset_obj,
@@ -120,6 +123,18 @@ def main():
         weight_decay=CONFIG["weight_decay"],
         device=device,
         use_tqdm=CONFIG["use_tqdm"],
+
+        # Learning rate scheduler.
+        scheduler_type=CONFIG["scheduler_type"],
+        scheduler_monitor=CONFIG["scheduler_monitor"],
+        scheduler_factor=CONFIG["scheduler_factor"],
+        scheduler_patience=CONFIG["scheduler_patience"],
+        scheduler_threshold=CONFIG["scheduler_threshold"],
+        scheduler_min_lr=CONFIG["scheduler_min_lr"],
+
+        # Best model selection.
+        best_acc_eps=CONFIG["best_acc_eps"],
+        best_loss_eps=CONFIG["best_loss_eps"],
     )
 
     print("\nTraining finished.")
@@ -128,7 +143,7 @@ def main():
 
     plot_training_history(
         history,
-        save_path=str(Path(CONFIG["save_dir"]) / "training_history.png"),
+        save_path=str(output_dir / "training_history.png"),
     )
 
     save_payload = {
@@ -139,6 +154,8 @@ def main():
         "protocol": protocol,
         "config": CONFIG,
         "best_val_acc": best_val_acc,
+        "best_val_loss": history.get("best_val_loss"),
+        "best_epoch": history.get("best_epoch"),
         "final_official_test_loss": final_test_loss,
         "final_official_test_acc": final_test_acc,
         "history": history,
@@ -146,7 +163,7 @@ def main():
         "input_description": "T x 2 x 25 x 3 -> per-person joint+bone feature -> T x 2 x 150",
     }
 
-    save_path = Path(CONFIG["save_dir"]) / f"two_person_bilstm_{protocol}.pth"
+    save_path = output_dir / f"two_person_bilstm_{protocol}.pth"
     torch.save(save_payload, save_path)
 
     print(f"Model and results saved to: {save_path}")
