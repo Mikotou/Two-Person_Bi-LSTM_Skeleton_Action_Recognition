@@ -7,9 +7,11 @@ The project supports both single-person and two-person action samples by convert
 
 ---
 
-## 1. Current project version (V2.1) Overview
+## 1. Current project version (V2.2) Overview
 
 The project processes raw NTU `.skeleton` files, extracts normalized skeleton features, builds PyTorch datasets, trains a two-stream Bi-LSTM classifier, and evaluates the model using Top-1 accuracy.
+
+Current TOP-1 acc is: `60.09%(Xsub)` and `61.27%(Xset)`
 
 The overall workflow is:
 
@@ -29,7 +31,7 @@ Raw NTU skeleton files
 
 ---
 
-## 2. Core Algorithms Used in the Project (V2.1)
+## 2. Core Algorithms Used in the Project (V2.2)
 
 2.1: Unified Two-Person Representation (`data_preprocess.py`)
 
@@ -129,6 +131,13 @@ Gradient clipping is applied during training to limit the maximum gradient norm.
 This helps stabilize LSTM training and reduces the risk of gradient explosion.
 ```
 
+2.15: Learning Rate Scheduler (`engine.py`, `config.py`)
+
+```text
+The project uses ReduceLROnPlateau to adjust the learning rate according to validation loss.
+When the validation loss stops improving for several epochs, the learning rate is reduced to make later training more stable.
+```
+
 
 ---
 
@@ -138,7 +147,7 @@ This helps stabilize LSTM training and reduces the risk of gradient explosion.
 
 ```text
 Stores the main configuration of the project.
-It includes dataset paths, model hyperparameters, training parameters, validation split settings, and output paths.
+It includes dataset paths, model hyperparameters, training parameters, learning rate scheduler settings, validation split settings, and output paths.
 ```
 
 3.2: `data_preprocess.py`
@@ -173,7 +182,7 @@ It includes the single-person Bi-LSTM encoder and the full two-person classifier
 
 ```text
 Implements the training, validation, and testing process.
-It handles loss computation, backpropagation, optimizer updates, gradient clipping, accuracy calculation, best model saving, and final evaluation.
+It handles loss computation, backpropagation, optimizer updates, gradient clipping, learning rate scheduling, accuracy calculation, best model saving, and final evaluation.
 ```
 
 3.7: `main.py`
@@ -230,6 +239,7 @@ The training process includes:
 4. Train the model with cross-entropy loss.
 5. Update model parameters using AdamW.
 6. Apply gradient clipping to stabilize LSTM training.
-7. Select the best model according to validation Top-1 accuracy.
-8. Evaluate the best model once on the official test set.
+7. Adjust the learning rate using ReduceLROnPlateau based on validation loss.
+8. Select the best model according to validation Top-1 accuracy, with validation loss as a tie-breaker.
+9. Evaluate the best model once on the official test set.
 ```
