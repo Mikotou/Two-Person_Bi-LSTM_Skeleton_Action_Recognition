@@ -16,17 +16,28 @@ def plot_training_history(history, save_path=None):
     plt.grid(True, alpha=0.3)
 
     plt.subplot(1, 2, 2)
-    plt.plot(epochs, history["train_acc"], marker="o", label="Train Accuracy")
-    plt.plot(epochs, history["val_acc"], marker="o", label="Validation Accuracy")
+    plt.plot(epochs, history["train_acc"], marker="o", label="Train Top-1")
+    plt.plot(epochs, history["val_acc"], marker="o", label="Validation Top-1")
+
+    final_test_acc = history.get("final_test_acc")
+    if final_test_acc is not None:
+        plt.axhline(
+            y=final_test_acc,
+            linestyle="--",
+            label=f"Final Official Test Top-1 = {final_test_acc:.4f}",
+        )
+
     plt.xlabel("Epoch")
-    plt.ylabel("Accuracy")
-    plt.title("Accuracy Curve")
+    plt.ylabel("Top-1 Accuracy")
+    plt.title("Top-1 Accuracy Curve")
     plt.legend()
     plt.grid(True, alpha=0.3)
 
     plt.tight_layout()
+
     if save_path is not None:
         plt.savefig(save_path, dpi=200, bbox_inches="tight")
+
     plt.show()
 
 
@@ -42,8 +53,8 @@ def plot_learning_curve(results, save_path=None):
         plt.annotate(lb, (xi, yi), textcoords="offset points", xytext=(0, 8), ha="center")
 
     plt.xlabel("Number of Training Samples")
-    plt.ylabel("Best Validation Accuracy")
-    plt.title("Validation Accuracy vs. Training Sample Size")
+    plt.ylabel("Best Accuracy")
+    plt.title("Accuracy vs. Training Sample Size")
     plt.grid(True, alpha=0.3)
 
     if save_path is not None:

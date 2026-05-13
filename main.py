@@ -5,12 +5,16 @@ from pathlib import Path
 import torch
 
 from config import CONFIG, DEVICE, SEED, ensure_output_dirs
-from data_utils import load_preprocessed_metadata, records_to_numpy_arrays, set_seed, worker_init_fn
+from data_utils import (
+    load_preprocessed_metadata,
+    set_seed,
+    stratified_train_val_split,
+    worker_init_fn,
+)
 from dataset import NTUPTDataset, build_dataloader
 from engine import train_model
-from experiments import run_learning_curve_experiment
-from model import BiLSTMClassifier
-from plots import plot_learning_curve, plot_training_history
+from model import TwoPersonBiLSTMClassifier
+from plots import plot_training_history
 
 
 def main():
@@ -21,33 +25,44 @@ def main():
     print("Current device:", device)
 
     (
-        train_records,
-        val_records,
+        dataset_obj,
+        official_train_indices,
+        official_test_indices,
         action_to_class,
         class_to_action,
-        feature_mean,
-        feature_std,
+        num_classes,
+        protocol,
     ) = load_preprocessed_metadata(CONFIG["dataset_root"])
 
-    train_paths, train_labels = records_to_numpy_arrays(train_records)
-    val_paths, val_labels = records_to_numpy_arrays(val_records)
+    train_indices, val_indices = stratified_train_val_split(
+        dataset_obj=dataset_obj,
+        train_indices=official_train_indices,
+        val_fraction=CONFIG["val_fraction"],
+        seed=CONFIG["val_seed"],
+    )
 
-    print(f"Training samples: {len(train_paths)}")
-    print(f"Validation samples: {len(val_paths)}")
-    print(f"Number of classes: {len(action_to_class)}")
+    print(f"Protocol: {protocol}")
+    print(f"Official training split samples: {len(official_train_indices)}")
+    print(f"Actual training samples: {len(train_indices)}")
+    print(f"Validation samples from official training split: {len(val_indices)}")
+    print(f"Official test samples: {len(official_test_indices)}")
+    print(f"Number of classes: {num_classes}")
 
     train_dataset = NTUPTDataset(
-        train_paths,
-        train_labels,
-        mean=feature_mean,
-        std=feature_std,
+        dataset_obj=dataset_obj,
+        indices=train_indices,
         standardize=CONFIG["use_standardization"],
     )
+
     val_dataset = NTUPTDataset(
-        val_paths,
-        val_labels,
-        mean=feature_mean,
-        std=feature_std,
+        dataset_obj=dataset_obj,
+        indices=val_indices,
+        standardize=CONFIG["use_standardization"],
+    )
+
+    test_dataset = NTUPTDataset(
+        dataset_obj=dataset_obj,
+        indices=official_test_indices,
         standardize=CONFIG["use_standardization"],
     )
 
@@ -60,6 +75,7 @@ def main():
         shuffle=True,
         worker_init=init_worker,
     )
+
     val_loader = build_dataloader(
         dataset=val_dataset,
         config=CONFIG,
@@ -68,22 +84,37 @@ def main():
         worker_init=init_worker,
     )
 
-    num_classes = len(action_to_class)
-    input_size = 25 * 3
+    test_loader = build_dataloader(
+        dataset=test_dataset,
+        config=CONFIG,
+        device=device,
+        shuffle=False,
+        worker_init=init_worker,
+    )
 
-    model = BiLSTMClassifier(
+    # 每个人每帧：
+    # joint feature = 25 * 3 = 75
+    # bone feature  = 25 * 3 = 75
+    # total input_size = 150
+    input_size = 25 * 3 * 2
+
+    model = TwoPersonBiLSTMClassifier(
         input_size=input_size,
         hidden_size=CONFIG["hidden_size"],
         num_layers=CONFIG["num_layers"],
         num_classes=num_classes,
         bidirectional=CONFIG["bidirectional"],
         dropout=CONFIG["dropout"],
+        share_person_streams=CONFIG["share_person_streams"],
     ).to(device)
 
-    model, history, best_val_acc = train_model(
+    print(model)
+
+    model, history, best_val_acc, final_test_loss, final_test_acc = train_model(
         model=model,
         train_loader=train_loader,
         val_loader=val_loader,
+        test_loader=test_loader,
         num_epochs=CONFIG["num_epochs"],
         lr=CONFIG["lr"],
         weight_decay=CONFIG["weight_decay"],
@@ -91,47 +122,35 @@ def main():
         use_tqdm=CONFIG["use_tqdm"],
     )
 
-    print(f"\nFull training finished. Best validation accuracy: {best_val_acc:.4f}")
+    print("\nTraining finished.")
+    print(f"Best validation Top-1 accuracy: {best_val_acc:.4f}")
+    print(f"Final official test Top-1 accuracy: {final_test_acc:.4f}")
 
     plot_training_history(
         history,
         save_path=str(Path(CONFIG["save_dir"]) / "training_history.png"),
     )
 
-    curve_results = run_learning_curve_experiment(
-        train_paths=train_paths,
-        train_labels=train_labels,
-        val_dataset=val_dataset,
-        mean=feature_mean,
-        std=feature_std,
-        input_size=input_size,
-        num_classes=num_classes,
-        config=CONFIG,
-        device=device,
-        worker_init=init_worker,
-    )
-
-    plot_learning_curve(
-        curve_results,
-        save_path=str(Path(CONFIG["save_dir"]) / "learning_curve.png"),
-    )
-
     save_payload = {
         "model_state_dict": model.state_dict(),
         "action_to_class": action_to_class,
         "class_to_action": class_to_action,
-        "feature_mean": feature_mean,
-        "feature_std": feature_std,
+        "num_classes": num_classes,
+        "protocol": protocol,
         "config": CONFIG,
         "best_val_acc": best_val_acc,
-        "curve_results": curve_results,
+        "final_official_test_loss": final_test_loss,
+        "final_official_test_acc": final_test_acc,
         "history": history,
+        "model_name": "TwoPersonBiLSTMClassifier_joint_bone_fusion",
+        "input_description": "T x 2 x 25 x 3 -> per-person joint+bone feature -> T x 2 x 150",
     }
 
-    save_path = Path(CONFIG["save_dir"]) / "bilstm_single_person_ntu120_windows.pth"
+    save_path = Path(CONFIG["save_dir"]) / f"two_person_bilstm_{protocol}.pth"
     torch.save(save_payload, save_path)
 
     print(f"Model and results saved to: {save_path}")
+
 
 if __name__ == "__main__":
     mp.freeze_support()
