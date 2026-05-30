@@ -5,7 +5,7 @@ SEED = 42
 DEVICE = "cpu"
 
 PROTOCOL = "ntu120_xset"  # "ntu120_xsub" or "ntu120_xset"
-DATA_VERSION = "v3.2_largeblocks_noacc_mixed"
+DATA_VERSION = "v3.1"
 
 CONFIG = {
     # Dataset paths.
@@ -65,7 +65,7 @@ CONFIG = {
     "best_loss_eps": 1e-6,
 
     # Output settings.
-    "save_dir": "./outputs_v3_largeblocks_noacc_mixed",
+    "save_dir": "./outputs_v3.1",
     "use_tqdm": True,
 }
 
