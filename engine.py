@@ -1,33 +1,29 @@
-from typing import Optional
-
 import torch
 import torch.nn as nn
+from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-
-def get_current_lr(optimizer) -> float:
-    """
-    Return the learning rate of the first optimizer parameter group.
-
-    In this project, all model parameters use the same learning rate,
-    so reading the first parameter group is sufficient.
-    """
-    return float(optimizer.param_groups[0]["lr"])
+TQDM_STYLE = {
+    "dynamic_ncols": True,
+    "ascii": " \u2501",
+    "colour": "green",
+    "bar_format": "{desc} {n_fmt}/{total_fmt} {bar:28} {elapsed}<{remaining} {rate_inv_fmt}{postfix}",
+}
 
 
 def run_one_epoch(
-    model,
-    loader,
-    criterion,
-    optimizer=None,
+    model: nn.Module,
+    loader: DataLoader,
+    criterion: nn.Module,
+    optimizer: torch.optim.Optimizer | None = None,
     device: str = "cpu",
-    epoch_idx: Optional[int] = None,
-    num_epochs: Optional[int] = None,
+    epoch_idx: int | None = None,
+    num_epochs: int | None = None,
     phase: str = "train",
     use_tqdm: bool = True,
-):
+) -> tuple[float, float]:
     is_train = optimizer is not None
-    model.train() if is_train else model.eval()
+    model.train(is_train)
 
     total_loss = 0.0
     total_correct = 0
@@ -36,14 +32,24 @@ def run_one_epoch(
     iterator = loader
 
     if use_tqdm:
+        epoch_desc = f"{phase} | epoch {epoch_idx:02d}/{num_epochs}" if epoch_idx is not None else phase
         iterator = tqdm(
             loader,
-            desc=f"{phase} | epoch {epoch_idx}/{num_epochs}" if epoch_idx is not None else phase,
+            desc=epoch_desc,
             leave=False,
+            unit="batch",
+            **TQDM_STYLE,
         )
 
     for batch_idx, (x, lengths, y) in enumerate(iterator):
-        x = x.to(device, non_blocking=True)
+        if isinstance(x, dict):
+            x = {
+                key: value.to(device, non_blocking=True)
+                for key, value in x.items()
+            }
+        else:
+            x = x.to(device, non_blocking=True)
+
         lengths = lengths.to(device, non_blocking=True)
         y = y.to(device, non_blocking=True)
 
@@ -54,7 +60,7 @@ def run_one_epoch(
             if is_train:
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
-                #Gradient clipping: The gradient norm of the entire model is limited to no more than 5.
+                # Limit the norm of all model gradients to 5.
                 nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
                 optimizer.step()
 
@@ -81,10 +87,10 @@ def run_one_epoch(
 
 
 def train_model(
-    model,
-    train_loader,
-    val_loader,
-    test_loader,
+    model: nn.Module,
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    test_loader: DataLoader,
     num_epochs: int,
     lr: float,
     weight_decay: float,
@@ -98,7 +104,7 @@ def train_model(
     scheduler_min_lr: float = 1e-6,
     best_acc_eps: float = 1e-6,
     best_loss_eps: float = 1e-6,
-):
+) -> tuple[nn.Module, dict[str, object], float, float, float]:
     """
     Train with train_loader, select the best checkpoint by val_loader,
     and evaluate the official test_loader only once after training.
@@ -161,15 +167,15 @@ def train_model(
         "final_test_acc": None,
     }
 
-    best_state = None   #Model parameter dictionary
+    best_state = None
     best_val_acc = -1.0
     best_val_loss = float("inf")
-    best_epoch = -1     #Record which epoch the best model appeared in.
+    best_epoch = -1
 
     epoch_range = range(1, num_epochs + 1)
 
     if use_tqdm:
-        progress_bar = tqdm(epoch_range, desc="Full training progress")
+        progress_bar = tqdm(epoch_range, desc="training", unit="epoch", **TQDM_STYLE)
     else:
         progress_bar = epoch_range
 
@@ -200,19 +206,16 @@ def train_model(
 
         # Step the learning rate scheduler after validation.
         if scheduler is not None:
-            if scheduler_monitor == "val_loss":
-                scheduler.step(val_loss)
-            elif scheduler_monitor == "val_acc":
-                scheduler.step(val_acc)
+            metric = val_loss if scheduler_monitor == "val_loss" else val_acc
+            scheduler.step(metric)
 
-        current_lr = get_current_lr(optimizer)
+        current_lr = float(optimizer.param_groups[0]["lr"])
 
         history["train_loss"].append(train_loss)
         history["train_acc"].append(train_acc)
         history["val_loss"].append(val_loss)
         history["val_acc"].append(val_acc)
         history["lr"].append(current_lr)
-
 
         # If validation accuracy is almost equal, lower validation loss is better.
         is_better = (
@@ -243,13 +246,17 @@ def train_model(
                 "best_val_loss": f"{best_val_loss:.4f}",
             })
 
-        print(
+        epoch_message = (
             f"Epoch [{epoch:02d}/{num_epochs}] | "
             f"lr={current_lr:.2e} | "
             f"train_loss={train_loss:.4f} train_top1={train_acc:.4f} | "
             f"val_loss={val_loss:.4f} val_top1={val_acc:.4f} | "
             f"best_val_top1={best_val_acc:.4f} best_val_loss={best_val_loss:.4f}"
         )
+        if use_tqdm:
+            tqdm.write(epoch_message)
+        else:
+            print(epoch_message)
 
     if best_state is not None:
         model.load_state_dict(best_state)

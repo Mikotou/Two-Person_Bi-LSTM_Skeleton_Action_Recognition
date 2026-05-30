@@ -1,9 +1,11 @@
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import matplotlib.pyplot as plt
 
 
-def plot_training_history(history, save_path=None):
+def plot_training_history(history: dict[str, Any], save_path: str | Path | None = None) -> None:
     epochs = range(1, len(history["train_loss"]) + 1)
 
     plt.figure(figsize=(12, 4))
@@ -45,7 +47,7 @@ def plot_training_history(history, save_path=None):
     plt.show()
 
 
-def plot_learning_curve(results, save_path=None):
+def plot_learning_curve(results: Sequence[dict[str, Any]], save_path: str | Path | None = None) -> None:
     x = [r["num_train_samples"] for r in results]
     y = [r["best_val_acc"] for r in results]
     labels = [f'{int(r["fraction"] * 100)}%' for r in results]
