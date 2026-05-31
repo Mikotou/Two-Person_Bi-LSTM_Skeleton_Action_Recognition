@@ -13,6 +13,8 @@ x, y, z
 
 It does not use RGB images, depth maps, optical flow, joint orientation, or raw body metadata.
 
+Current Top-1 accuracy: ```66.6%(Xset)``` and ```66.1%(Xsub)```
+
 ---
 
 ## 1. Project Overview
