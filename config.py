@@ -5,7 +5,7 @@ SEED = 42
 DEVICE = "cpu"
 
 PROTOCOL = "ntu120_xset"  # "ntu120_xsub" or "ntu120_xset"
-DATA_VERSION = "v3.2_largeblocks_noacc_mixed"
+DATA_VERSION = "v3.1"
 
 CONFIG = {
     # Dataset paths.
@@ -16,19 +16,13 @@ CONFIG = {
     "dataset_root": f"./ntu_preprocessed/{PROTOCOL}_{DATA_VERSION}",
     "missing_file": r"./NTU_RGBD120_samples_with_missing_skeletons.txt",
 
-    # Large-block preprocessing.
-    # 8192 gives about 14 files for NTU120. If preprocessing is killed, use 4096.
     "preprocess_shard_size": 8192,
 
-    # Reading mode.
-    # Preload all blocks once, then use normal random batches.
-    # This is closer to the old one-file training behavior.
     "preload_shards": True,
     "shard_cache_size": 2,
     "use_shard_batch_sampler": False,
 
     # DataLoader settings.
-    # Keep workers at 0 when preload_shards=True to avoid copying large tensors.
     "train_num_workers": 0,
     "eval_num_workers": 0,
     "prefetch_factor": 2,
@@ -65,7 +59,7 @@ CONFIG = {
     "best_loss_eps": 1e-6,
 
     # Output settings.
-    "save_dir": "./outputs_v3_largeblocks_noacc_mixed",
+    "save_dir": "./outputs_v3.1",
     "use_tqdm": True,
 }
 
