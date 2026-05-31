@@ -1,245 +1,590 @@
-# Two-Person Bi-LSTM Skeleton Action Recognition
+# NTU RGB+D 120 Skeleton Action Recognition
 
-This project implements a skeleton-based action recognition pipeline based on the NTU RGB+D 120 dataset.  
-The main goal is to classify human actions from 3D skeleton sequences using a two-person Bi-LSTM model with joint and bone features.
+[中文版本](./README.zh-CN.md)
 
-The project supports both single-person and two-person action samples by converting every skeleton sequence into a unified two-person representation.
+This project implements a skeleton-based action recognition pipeline for the **NTU RGB+D 120** dataset.
+It reads raw `.skeleton` files, builds three feature streams, trains a self-attention + Bi-LSTM classifier, and evaluates the model with Top-1 accuracy.
+
+The code only uses 3D joint coordinates:
+
+```text
+x, y, z
+```
+
+It does not use RGB images, depth maps, optical flow, joint orientation, or raw body metadata.
 
 ---
 
-## 1. Current project version (V2.2) Overview
+## 1. Project Overview
 
-The project processes raw NTU `.skeleton` files, extracts normalized skeleton features, builds PyTorch datasets, trains a two-stream Bi-LSTM classifier, and evaluates the model using Top-1 accuracy.
-
-Current TOP-1 acc is: `60.09%(Xsub)` and `61.27%(Xset)`
-
-The overall workflow is:
+The project supports both one-person and two-person samples. Each raw skeleton sequence is converted into a unified two-person tensor:
 
 ```text
-Raw NTU skeleton files
-→ Missing sample filtering
-→ Official train/test split
-→ Unified two-person skeleton representation
-→ Root-centered normalization
-→ Bone-scale normalization
-→ Joint and bone feature extraction
-→ PyTorch dataset construction
-→ Two-person Bi-LSTM encoding
-→ Feature fusion
-→ Action classification
-```
-
----
-
-## 2. Core Algorithms Used in the Project (V2.2)
-
-2.1: Unified Two-Person Representation (`data_preprocess.py`)
-
-```text
-Whether a sample contains one or two persons, it is unified into [T, 2, 25, 3].
-For single-person samples, the second person is zero-filled so that all inputs share the same shape.
-```
-
-2.2: Root-Centered Normalization (`data_preprocess.py`)
-
-```text
-Each person’s skeleton sequence subtracts the coordinates of joint 1, making the model focus more on relative body posture.
-This reduces the influence of global position changes in the scene.
-```
-
-2.3: Bone-Scale Normalization (`data_preprocess.py`)
-
-```text
-The code computes the average bone length over valid frames and uses it to scale the coordinates.
-This reduces feature-scale differences caused by body size, height, or camera distance.
-```
-
-2.4: Joint-Bone Feature Fusion (`data_preprocess.py`)
-
-```text
-The joint feature and bone feature are concatenated to form a 150-dimensional feature vector for each person in each frame.
-The final preprocessed feature shape becomes [T, 2, 150].
-```
-
-2.5: Variable-Length Sequence Padding (`dataset.py`)
-
-```text
-Different action samples may contain different numbers of frames.
-The collate function pads sequences in the same batch to the same temporal length while preserving the original sequence lengths.
-```
-
-2.6: Packed Sequence LSTM (`model.py`)
-
-```text
-The model uses packed sequences to process variable-length skeleton data.
-This allows the LSTM to ignore padded frames and focus only on valid action frames.
-```
-
-2.7: Bi-LSTM Temporal Modeling (`model.py`)
-
-```text
-A Bidirectional LSTM is used to model temporal dependencies in skeleton sequences.
-The forward LSTM captures information from the beginning to the end of the action, while the backward LSTM captures information from the end to the beginning.
-```
-
-2.8: Two-Person Bi-LSTM Encoding (`model.py`)
-
-```text
-The input feature is separated into person 1 and person 2 streams.
-Each person’s temporal skeleton feature is encoded by a Bi-LSTM encoder to obtain a compact action representation.
-```
-
-2.9: Shared Person Stream Design (`model.py`, `config.py`)
-
-```text
-When shared person streams are enabled, person 1 and person 2 use the same Bi-LSTM encoder parameters.
-This reduces the number of model parameters and forces both persons to be represented by the same temporal encoding strategy.
-```
-
-2.10: Two-Person Feature Fusion (`model.py`)
-
-```text
-The model fuses the encoded features of two persons using [h1, h2, |h1 - h2|, h1 * h2].
-This fusion strategy preserves individual person features while explicitly modeling feature difference and element-wise interaction.
-```
-
-2.11: MLP Classifier (`model.py`)
-
-```text
-The fused two-person feature is passed into a multilayer perceptron classifier.
-The classifier maps the fused representation to the final action class logits.
-```
-
-2.12: Cross-Entropy Loss (`engine.py`)
-
-```text
-The project uses cross-entropy loss for multi-class action classification.
-The model outputs raw logits, and the softmax operation is handled internally by the loss function.
-```
-
-2.13: AdamW Optimizer (`engine.py`, `config.py`)
-
-```text
-The model is trained using the AdamW optimizer.
-AdamW improves the weight decay mechanism of Adam and is commonly used for deep learning model training.
-```
-
-2.14: Gradient Clipping (`engine.py`)
-
-```text
-Gradient clipping is applied during training to limit the maximum gradient norm.
-This helps stabilize LSTM training and reduces the risk of gradient explosion.
-```
-
-2.15: Learning Rate Scheduler (`engine.py`, `config.py`)
-
-```text
-The project uses ReduceLROnPlateau to adjust the learning rate according to validation loss.
-When the validation loss stops improving for several epochs, the learning rate is reduced to make later training more stable.
-```
-
-
----
-
-## 3. Main Files in the Project
-
-3.1: `config.py`
-
-```text
-Stores the main configuration of the project.
-It includes dataset paths, model hyperparameters, training parameters, learning rate scheduler settings, validation split settings, and output paths.
-```
-
-3.2: `data_preprocess.py`
-
-```text
-Converts raw NTU skeleton files into preprocessed PyTorch data.
-It performs missing sample filtering, official split assignment, skeleton normalization, joint-bone feature extraction, and dataset saving.
-```
-
-3.3: `data_utils.py`
-
-```text
-Provides utility functions for training and data preparation.
-It includes random seed setting, safe PyTorch loading, metadata loading, stratified train-validation splitting, and DataLoader worker initialization.
-```
-
-3.4: `dataset.py`
-
-```text
-Defines the PyTorch dataset and dataloader logic.
-It loads preprocessed skeleton features, returns sequence data and labels, and pads variable-length sequences within each batch.
-```
-
-3.5: `model.py`
-
-```text
-Defines the core two-person Bi-LSTM action recognition model.
-It includes the single-person Bi-LSTM encoder and the full two-person classifier with feature fusion.
-```
-
-3.6: `engine.py`
-
-```text
-Implements the training, validation, and testing process.
-It handles loss computation, backpropagation, optimizer updates, gradient clipping, learning rate scheduling, accuracy calculation, best model saving, and final evaluation.
-```
-
-3.7: `main.py`
-
-```text
-This file is the main entry point of the training pipeline.
-It loads the configuration, prepares datasets and dataloaders, builds the model, starts training, evaluates the final model, and saves the results.
-```
-
----
-
-## 4. Model Architecture
-
-The model architecture can be summarized as:
-
-```text
-Input feature: [B, T, 2, 150]
-
-Person 1 feature: [B, T, 150]
-Person 2 feature: [B, T, 150]
-
-Person 1 Bi-LSTM Encoder → h1
-Person 2 Bi-LSTM Encoder → h2
-
-Feature fusion:
-[h1, h2, |h1 - h2|, h1 * h2]
-
-MLP Classifier
-
-Output:
-[B, num_classes]
+raw_x: [T, 2, 25, 3]
 ```
 
 where:
 
 ```text
-B: batch size
-T: number of frames
-2: maximum number of persons
-150: joint-bone feature dimension for each person
-num_classes: number of action classes
+T  = number of frames
+2  = maximum number of persons
+25 = number of NTU skeleton joints
+3  = xyz coordinates
+```
+
+The main model class is:
+
+```text
+ThreeStreamsSelfAttention_BiLSTM_Classifier
+```
+
+The current data version is:
+
+```text
+DATA_VERSION = "v3.1"
+```
+
+The overall workflow is:
+
+```text
+Raw NTU .skeleton files
+-> missing-sample filtering
+-> official XSub / XSet split
+-> unified two-person xyz tensor
+-> joint, bone, and interaction feature streams
+-> person and interaction masks
+-> large-block shard storage
+-> train-only standardization
+-> variable-length batch padding
+-> token self-attention
+-> stream self-attention fusion
+-> packed Bi-LSTM temporal modeling
+-> temporal attention pooling
+-> action classification
 ```
 
 ---
 
-## 5. Training Strategy
+## 2. Feature Design
 
-The training process includes:
+Each preprocessed sample contains:
 
 ```text
-1. Load preprocessed skeleton features base on Xset or Xsub.
-2. Split the official training set into training and validation subsets.
-3. Build train, validation, and test dataloaders.
-4. Train the model with cross-entropy loss.
-5. Update model parameters using AdamW.
-6. Apply gradient clipping to stabilize LSTM training.
-7. Adjust the learning rate using ReduceLROnPlateau based on validation loss.
-8. Select the best model according to validation Top-1 accuracy, with validation loss as a tie-breaker.
-9. Evaluate the best model once on the official test set.
+joint:            [T, 2, 25, 6]
+bone:             [T, 2, 25, 8]
+interaction:      [T, 51, 8]
+person_mask:      [T, 2]
+interaction_mask: [T]
+```
+
+### 2.1 Joint Stream
+
+File:
+
+```text
+joint_feature.py
+```
+
+The joint stream uses normalized joint coordinates and first-order velocity.
+
+Input:
+
+```text
+raw_x:       [T, 2, 25, 3]
+person_mask: [T, 2]
+```
+
+Processing:
+
+```text
+1. Normalize each person separately.
+2. Subtract the root joint from all joints.
+3. Scale coordinates by average valid bone length.
+4. Compute first-order velocity.
+5. Concatenate normalized xyz and velocity.
+6. Set invalid person frames to zero.
+```
+
+Output:
+
+```text
+joint: [T, 2, 25, 6]
+```
+
+Feature channels:
+
+```text
+[x, y, z, vx, vy, vz]
+```
+
+### 2.2 Bone Stream
+
+File:
+
+```text
+bone_feature.py
+```
+
+The bone stream is built from the normalized joint coordinates.
+
+Processing:
+
+```text
+1. Build 25 NTU bone slots.
+2. Compute each bone vector as joint - parent_joint.
+3. Compute bone length.
+4. Compute first-order bone velocity.
+5. Compute adjacent-bone cosine.
+6. Concatenate all bone features.
+7. Set invalid person frames to zero.
+```
+
+Output:
+
+```text
+bone: [T, 2, 25, 8]
+```
+
+Feature channels:
+
+```text
+[bone_dx, bone_dy, bone_dz, bone_length, bone_vx, bone_vy, bone_vz, adjacent_cos]
+```
+
+### 2.3 Interaction Stream
+
+File:
+
+```text
+interaction_feature.py
+```
+
+The interaction stream describes two-person relations. It is valid only when both persons exist in the same frame.
+
+The stream contains 51 relation tokens:
+
+```text
+1  root-to-root relation token
+25 matching-joint relation tokens
+25 matching-bone relation tokens
+```
+
+Processing:
+
+```text
+1. Normalize both persons with one shared bone scale.
+2. Use person 1 root as the coordinate reference.
+3. Compute person-2 minus person-1 joint relations.
+4. Compute person-2 minus person-1 bone relations.
+5. Add distance, velocity, and extra relation values.
+6. Set invalid interaction frames to zero.
+```
+
+Output:
+
+```text
+interaction: [T, 51, 8]
+```
+
+Feature channels:
+
+```text
+[rel_x, rel_y, rel_z, distance, rel_vx, rel_vy, rel_vz, extra]
+```
+
+For matching-bone tokens, `extra` is the cosine similarity between the two matching bone directions. For root and joint tokens, `extra` is zero.
+
+---
+
+## 3. Mask Design
+
+The code uses masks to separate real data from missing persons, invalid interactions, and padded frames.
+
+### 3.1 Person Mask
+
+File:
+
+```text
+feature_utils.py
+```
+
+Shape:
+
+```text
+person_mask: [T, 2]
+```
+
+Definition:
+
+```text
+person_mask[t, p] = True  if person p has non-zero joint coordinates in frame t
+person_mask[t, p] = False otherwise
+```
+
+Used for:
+
+```text
+joint and bone feature masking
+joint and bone velocity computation
+standardization statistics
+post-standardization zero masking
+joint and bone token masks in the model
+```
+
+### 3.2 Interaction Mask
+
+Shape:
+
+```text
+interaction_mask: [T]
+```
+
+Definition:
+
+```text
+interaction_mask[t] = person_mask[t, 0] and person_mask[t, 1]
+```
+
+Used for:
+
+```text
+interaction feature masking
+interaction velocity computation
+interaction token masks
+stream-level interaction masking
+has_interaction flag construction
+```
+
+### 3.3 Frame Mask
+
+The frame mask is created inside the model from sequence lengths after batch padding.
+
+Shape:
+
+```text
+frame_mask: [B, T_max]
+```
+
+Definition:
+
+```text
+frame_mask[b, t] = True  if t < lengths[b]
+frame_mask[b, t] = False if t is padding
+```
+
+Used for:
+
+```text
+token masks
+stream masks
+packed Bi-LSTM input
+temporal attention pooling
+padding-frame exclusion
+```
+
+---
+
+## 4. Data Storage and Loading
+
+Preprocessing is implemented in:
+
+```text
+data_preprocess.py
+```
+
+Run:
+
+```bash
+python data_preprocess.py
+```
+
+The output folder is:
+
+```text
+./ntu_preprocessed/<protocol>_<DATA_VERSION>/
+```
+
+Example:
+
+```text
+./ntu_preprocessed/ntu120_xset_v3.1/
+```
+
+Stored files:
+
+```text
+split_meta.pt
+shards/
+  shard_00000.pt
+  shard_00001.pt
+  ...
+```
+
+The project uses large-block shard storage. Each shard concatenates multiple variable-length samples along the time dimension and stores offsets and lengths for indexing.
+
+Main shard fields:
+
+```text
+joint_data
+bone_data
+interaction_data
+person_mask_data
+interaction_mask_data
+offsets
+lengths
+labels
+```
+
+The dataset code in `dataset.py` reads a sample by `index_map`, `offsets`, and `lengths`.
+
+Standardization is computed from the actual training subset only. Invalid person tokens and invalid interaction frames are excluded. After standardization, masks are applied again so invalid features remain zero.
+
+Batch padding produces:
+
+```text
+joint:            [B, T_max, 2, 25, 6]
+bone:             [B, T_max, 2, 25, 8]
+interaction:      [B, T_max, 51, 8]
+person_mask:      [B, T_max, 2]
+interaction_mask: [B, T_max]
+lengths:          [B]
+labels:           [B]
+```
+
+---
+
+## 5. Model Algorithm
+
+The model is implemented in:
+
+```text
+model.py
+```
+
+Input:
+
+```text
+joint:       [B, T, 2, 25, 6]
+bone:        [B, T, 2, 25, 8]
+interaction: [B, T, 51, 8]
+```
+
+### 5.1 Token Self-Attention
+
+Joint and bone streams are reshaped into 50 tokens per frame:
+
+```text
+2 persons * 25 joints = 50 tokens
+```
+
+The interaction stream already has 51 relation tokens.
+
+Each stream uses:
+
+```text
+linear projection
+token identity embeddings
+multi-head self-attention
+masked attention pooling
+```
+
+Token identity embeddings include:
+
+```text
+absolute token embedding
+local joint / bone / relation id embedding
+person embedding for joint and bone tokens
+relation type embedding for interaction tokens
+```
+
+### 5.2 Stream Self-Attention Fusion
+
+For each frame, the model builds three stream tokens:
+
+```text
+joint_frame
+bone_frame
+interaction_frame
+```
+
+The stream fusion module applies self-attention across these three streams. The interaction stream is masked out when the frame is not a valid two-person frame.
+
+### 5.3 Temporal Modeling
+
+The model keeps both stream-specific features and the fused stream feature:
+
+```text
+concat[joint_frame, bone_frame, interaction_frame, fused_frame]
+```
+
+Then it applies:
+
+```text
+linear projection
+packed Bi-LSTM
+temporal attention pooling
+```
+
+Packed sequences allow the Bi-LSTM to ignore padded frames.
+
+### 5.4 Classification
+
+The final temporal feature is concatenated with one binary flag:
+
+```text
+has_interaction
+```
+
+This flag tells the classifier whether the sample contains at least one valid two-person interaction frame.
+
+Output:
+
+```text
+logits: [B, 120]
+```
+
+The latest attention weights are stored in:
+
+```python
+model.last_attention
+```
+
+---
+
+## 6. Training Strategy
+
+Training entry point:
+
+```bash
+python main.py
+```
+
+Training process:
+
+```text
+1. Load preprocessed metadata from split_meta.pt.
+2. Optionally preload all shard blocks.
+3. Split official training samples into train and validation subsets by class.
+4. Compute train-only standardization statistics.
+5. Build train, validation, and official test dataloaders.
+6. Train with cross-entropy loss.
+7. Update parameters with AdamW.
+8. Apply gradient clipping with max_norm = 5.0.
+9. Use ReduceLROnPlateau for learning-rate scheduling.
+10. Select the best model by validation Top-1 accuracy.
+11. Use validation loss as the tie-breaker.
+12. Evaluate the selected model once on the official test set.
+13. Save checkpoint and training curve.
+```
+
+Main configuration:
+
+```text
+batch_size = 64
+num_epochs = 30
+hidden_size = 128
+d_model = 64
+dropout = 0.3
+lr = 1e-3
+weight_decay = 1e-4
+val_fraction = 0.10
+use_standardization = True
+```
+
+---
+
+## 7. Usage
+
+Edit paths and protocol in `config.py`:
+
+```python
+PROTOCOL = "ntu120_xset"  # or "ntu120_xsub"
+CONFIG["raw_root"] = "./skeleton data"
+CONFIG["preprocess_save_root"] = "./ntu_preprocessed"
+CONFIG["missing_file"] = "./NTU_RGBD120_samples_with_missing_skeletons.txt"
+```
+
+Preprocess:
+
+```bash
+python data_preprocess.py
+```
+
+Train and evaluate:
+
+```bash
+python main.py
+```
+
+Check outputs:
+
+```text
+outputs_v3.1/Xset/
+outputs_v3.1/Xsub/
+```
+
+Main checkpoint:
+
+```text
+two_person_bilstm_<protocol>.pth
+```
+
+---
+
+## 8. Main Files
+
+```text
+config.py              project configuration
+skeleton_io.py         .skeleton parser, official split, label mapping
+feature_utils.py       masks, normalization, velocity
+joint_feature.py       joint stream construction
+bone_feature.py        bone stream construction
+interaction_feature.py interaction stream construction
+data_preprocess.py     preprocessing and shard saving
+dataset.py             dataset loading, standardization, padding
+model.py               three-stream self-attention + Bi-LSTM classifier
+engine.py              training, validation, and test loops
+main.py                training entry point
+plots.py               training curve plotting
+```
+
+---
+
+## 9. Output Files
+
+After preprocessing:
+
+```text
+ntu_preprocessed/<protocol>_v3.1/
+  split_meta.pt
+  shards/
+    shard_00000.pt
+    shard_00001.pt
+    ...
+```
+
+After training:
+
+```text
+outputs_v3.1/Xset/
+outputs_v3.1/Xsub/
+```
+
+Saved checkpoint fields:
+
+```text
+model_state_dict
+action_to_class
+class_to_action
+num_classes
+protocol
+config
+standardization_stats
+best_val_acc
+best_val_loss
+best_epoch
+final_official_test_loss
+final_official_test_acc
+history
+model_name
 ```
