@@ -63,32 +63,61 @@ def load_missing_names(missing_file: Path | None) -> set[str]:
 
 
 def read_two_person_xyz(file_path: Path) -> tuple[torch.Tensor, dict]:
-    """Read only xyz and return [T, 2, 25, 3]."""
+    """Read xyz by official body ID and return [T, 2, 25, 3]."""
     file_path = Path(file_path)
     max_bodies_in_file = 0
 
     with open(file_path, "r", encoding="utf-8") as f:
         num_frames = int(f.readline().strip())
-        frames = np.zeros((num_frames, MAX_BODIES, EXPECTED_JOINTS, 3), dtype=np.float32)
+        frame_bodies = []
+        body_frame_counts = {}
+        body_first_seen = {}
 
         for t in range(num_frames):
             num_bodies = int(f.readline().strip())
             max_bodies_in_file = max(max_bodies_in_file, num_bodies)
+            bodies = []
+            frame_body_ids = set()
 
-            for body_idx in range(num_bodies):
-                f.readline()  # body info, not used
+            for _ in range(num_bodies):
+                body_info = f.readline().split()
+                body_id = int(body_info[0])
                 num_joints = int(f.readline().strip())
+                body_xyz = np.zeros((EXPECTED_JOINTS, 3), dtype=np.float32)
 
                 for joint_idx in range(num_joints):
                     values = f.readline().split()
-                    if body_idx < MAX_BODIES and joint_idx < EXPECTED_JOINTS:
-                        frames[t, body_idx, joint_idx, 0] = float(values[0])
-                        frames[t, body_idx, joint_idx, 1] = float(values[1])
-                        frames[t, body_idx, joint_idx, 2] = float(values[2])
+                    if joint_idx < EXPECTED_JOINTS:
+                        body_xyz[joint_idx, 0] = float(values[0])
+                        body_xyz[joint_idx, 1] = float(values[1])
+                        body_xyz[joint_idx, 2] = float(values[2])
+
+                bodies.append((body_id, body_xyz))
+                if body_id not in body_first_seen:
+                    body_first_seen[body_id] = len(body_first_seen)
+                if body_id not in frame_body_ids:
+                    body_frame_counts[body_id] = body_frame_counts.get(body_id, 0) + 1
+                    frame_body_ids.add(body_id)
+
+            frame_bodies.append(bodies)
+
+    selected_body_ids = sorted(
+        body_frame_counts,
+        key=lambda body_id: (-body_frame_counts[body_id], body_first_seen[body_id]),
+    )[:MAX_BODIES]
+    body_slots = {body_id: slot for slot, body_id in enumerate(selected_body_ids)}
+    frames = np.zeros((num_frames, MAX_BODIES, EXPECTED_JOINTS, 3), dtype=np.float32)
+
+    for t, bodies in enumerate(frame_bodies):
+        for body_id, body_xyz in bodies:
+            slot = body_slots.get(body_id)
+            if slot is not None:
+                frames[t, slot] = body_xyz
 
     info = {
         "num_frames": int(num_frames),
         "max_bodies_in_file": int(max_bodies_in_file),
         "is_single_person_only": bool(max_bodies_in_file <= 1),
+        "body_ids": selected_body_ids,
     }
     return torch.from_numpy(frames), info

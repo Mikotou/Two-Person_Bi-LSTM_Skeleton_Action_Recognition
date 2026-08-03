@@ -36,6 +36,7 @@ def load_preprocessed_metadata(
         )
 
     meta = safe_torch_load(split_meta_path, map_location="cpu")
+    meta["shard_root"] = str((root / "shards").resolve())
     if meta.get("storage_format") != "sharded_blocks":
         raise ValueError("This optimized project only supports sharded_blocks.")
 
