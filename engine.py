@@ -94,6 +94,7 @@ def train_model(
     num_epochs: int,
     lr: float,
     weight_decay: float,
+    early_stopping_patience: int = 0,
     device: str = "cpu",
     use_tqdm: bool = True,
     scheduler_type: str = "plateau",
@@ -112,6 +113,10 @@ def train_model(
     Learning rate scheduler:
     ReduceLROnPlateau is used by default and is monitored by validation loss.
     """
+    early_stopping_patience = int(early_stopping_patience)
+    if early_stopping_patience < 0:
+        raise ValueError("early_stopping_patience must be non-negative.")
+
     criterion = nn.CrossEntropyLoss()
 
     optimizer = torch.optim.AdamW(
@@ -163,6 +168,7 @@ def train_model(
         "best_epoch": None,
         "best_val_acc": None,
         "best_val_loss": None,
+        "stopped_epoch": None,
         "final_test_loss": None,
         "final_test_acc": None,
     }
@@ -171,6 +177,7 @@ def train_model(
     best_val_acc = -1.0
     best_val_loss = float("inf")
     best_epoch = -1
+    epochs_without_improvement = 0
 
     epoch_range = range(1, num_epochs + 1)
 
@@ -234,6 +241,15 @@ def train_model(
                 k: v.detach().cpu().clone()
                 for k, v in model.state_dict().items()
             }
+            epochs_without_improvement = 0
+        else:
+            epochs_without_improvement += 1
+
+        early_stop_status = (
+            f"{epochs_without_improvement}/{early_stopping_patience}"
+            if early_stopping_patience > 0
+            else "off"
+        )
 
         if use_tqdm:
             progress_bar.set_postfix({
@@ -244,6 +260,7 @@ def train_model(
                 "val_top1": f"{val_acc:.4f}",
                 "best_val_top1": f"{best_val_acc:.4f}",
                 "best_val_loss": f"{best_val_loss:.4f}",
+                "early_stop": early_stop_status,
             })
 
         epoch_message = (
@@ -251,12 +268,29 @@ def train_model(
             f"lr={current_lr:.2e} | "
             f"train_loss={train_loss:.4f} train_top1={train_acc:.4f} | "
             f"val_loss={val_loss:.4f} val_top1={val_acc:.4f} | "
-            f"best_val_top1={best_val_acc:.4f} best_val_loss={best_val_loss:.4f}"
+            f"best_val_top1={best_val_acc:.4f} best_val_loss={best_val_loss:.4f} | "
+            f"early_stop={early_stop_status}"
         )
         if use_tqdm:
             tqdm.write(epoch_message)
         else:
             print(epoch_message)
+
+        should_stop = (
+            early_stopping_patience > 0
+            and epochs_without_improvement >= early_stopping_patience
+        )
+        if should_stop:
+            history["stopped_epoch"] = epoch
+            message = (
+                f"Early stopping at epoch {epoch}: validation checkpoint "
+                f"did not improve for {early_stopping_patience} consecutive epochs."
+            )
+            if use_tqdm:
+                tqdm.write(message)
+            else:
+                print(message)
+            break
 
     if best_state is not None:
         model.load_state_dict(best_state)

@@ -5,13 +5,13 @@ SEED = 42
 DEVICE = "cpu"
 
 PROTOCOL = "ntu120_xset"  # "ntu120_xsub" or "ntu120_xset"
-DATA_VERSION = "v3.1"
+DATA_VERSION = "v3.3"
 
 CONFIG = {
     # Dataset paths.
     "protocol": PROTOCOL,
     "data_version": DATA_VERSION,
-    "raw_root": r"./skeleton data",
+    "raw_root": r"./skeleton_data",
     "preprocess_save_root": r"./ntu_preprocessed",
     "dataset_root": f"./ntu_preprocessed/{PROTOCOL}_{DATA_VERSION}",
     "missing_file": r"./NTU_RGBD120_samples_with_missing_skeletons.txt",
@@ -41,7 +41,8 @@ CONFIG = {
     # Training settings.
     "lr": 1e-3,
     "weight_decay": 1e-4,
-    "num_epochs": 30,
+    "num_epochs": 50,
+    "early_stopping_patience": 4,
     "val_fraction": 0.10,
     "val_seed": SEED,
     "use_standardization": True,
@@ -59,7 +60,7 @@ CONFIG = {
     "best_loss_eps": 1e-6,
 
     # Output settings.
-    "save_dir": "./outputs_v3.1",
+    "save_dir": "./outputs_v3.3",
     "use_tqdm": True,
 }
 

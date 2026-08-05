@@ -50,7 +50,10 @@ def save_pt(obj: Any, path: Path) -> None:
     tmp_path.replace(path)
 
 
-def build_features(raw_x: torch.Tensor) -> dict[str, Any]:
+def build_features(
+    raw_x: torch.Tensor,
+    joint_confidence: torch.Tensor,
+) -> dict[str, Any]:
     """Build all streams for one sample."""
     person_mask = two_person_valid_mask(raw_x)
     joint, joint_xyz = build_joint_stream(raw_x, person_mask)
@@ -61,6 +64,7 @@ def build_features(raw_x: torch.Tensor) -> dict[str, Any]:
         "joint": joint.contiguous(),
         "bone": bone.contiguous(),
         "interaction": interaction.contiguous(),
+        "joint_confidence": joint_confidence.float().contiguous(),
         "person_mask": person_mask.contiguous(),
         "interaction_mask": interaction_mask.contiguous(),
     }
@@ -72,6 +76,7 @@ def empty_block() -> dict[str, torch.Tensor]:
         "joint_data": torch.empty((0, 2, 25, JOINT_DIM), dtype=torch.float32),
         "bone_data": torch.empty((0, 2, 25, BONE_DIM), dtype=torch.float32),
         "interaction_data": torch.empty((0, 51, INTERACTION_DIM), dtype=torch.float32),
+        "joint_confidence_data": torch.empty((0, 2, 25), dtype=torch.float32),
         "person_mask_data": torch.empty((0, 2), dtype=torch.bool),
         "interaction_mask_data": torch.empty((0,), dtype=torch.bool),
         "offsets": torch.zeros((1,), dtype=torch.long),
@@ -88,6 +93,7 @@ def pack_items(samples: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
     joint_list = []
     bone_list = []
     interaction_list = []
+    joint_confidence_list = []
     person_mask_list = []
     interaction_mask_list = []
     offsets = [0]
@@ -102,6 +108,7 @@ def pack_items(samples: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         joint_list.append(sample["joint"].float().contiguous())
         bone_list.append(sample["bone"].float().contiguous())
         interaction_list.append(sample["interaction"].float().contiguous())
+        joint_confidence_list.append(sample["joint_confidence"].float().contiguous())
         person_mask_list.append(sample["person_mask"].bool().contiguous())
         interaction_mask_list.append(sample["interaction_mask"].bool().contiguous())
 
@@ -113,6 +120,7 @@ def pack_items(samples: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         "joint_data": torch.cat(joint_list, dim=0).contiguous(),
         "bone_data": torch.cat(bone_list, dim=0).contiguous(),
         "interaction_data": torch.cat(interaction_list, dim=0).contiguous(),
+        "joint_confidence_data": torch.cat(joint_confidence_list, dim=0).contiguous(),
         "person_mask_data": torch.cat(person_mask_list, dim=0).contiguous(),
         "interaction_mask_data": torch.cat(interaction_mask_list, dim=0).contiguous(),
         "offsets": torch.tensor(offsets, dtype=torch.long),
@@ -167,7 +175,7 @@ def prepare_official_dataset() -> None:
     print(f"Save root: {output_root}")
     print(f"Files: {len(all_files)}")
     print(f"Large block size: {SHARD_SIZE}")
-    print("Saved: large blocks with joint, bone, interaction, masks, labels, split indices")
+    print("Saved: large blocks with joint, bone, interaction, confidence, masks, labels, split indices")
     print(f"Feature dims: joint={JOINT_DIM}, bone={BONE_DIM}, interaction={INTERACTION_DIM}")
     print("Not saved: acceleration, raw skeleton, RGB, depth, body metadata, source file names")
 
@@ -203,8 +211,8 @@ def prepare_official_dataset() -> None:
                 skipped += 1
                 continue
 
-            raw_x, _ = read_two_person_xyz(file_path)
-            features = build_features(raw_x)
+            raw_x, skeleton_info = read_two_person_xyz(file_path)
+            features = build_features(raw_x, skeleton_info["joint_confidence"])
             label = action_id - 1
             split = official_split(meta, PROTOCOL)
 
@@ -246,11 +254,13 @@ def prepare_official_dataset() -> None:
             "joint": ["T", 2, 25, JOINT_DIM],
             "bone": ["T", 2, 25, BONE_DIM],
             "interaction": ["T", 51, INTERACTION_DIM],
+            "joint_confidence": ["T", 2, 25],
         },
         "feature_description": {
             "joint": "xyz + velocity",
             "bone": "bone vector + length + velocity + adjacent cosine",
             "interaction": "relative vector + distance + velocity + extra",
+            "joint_confidence": "NTU tracking state mapped to 0.0, 0.5, 1.0",
             "note": "no acceleration; large blocks; normal global shuffle during training",
         },
         "total_samples": len(sample_labels),

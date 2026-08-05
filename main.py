@@ -154,6 +154,7 @@ def main() -> None:
         num_epochs=CONFIG["num_epochs"],
         lr=CONFIG["lr"],
         weight_decay=CONFIG["weight_decay"],
+        early_stopping_patience=CONFIG["early_stopping_patience"],
         device=device,
         use_tqdm=CONFIG["use_tqdm"],
         scheduler_type=CONFIG["scheduler_type"],

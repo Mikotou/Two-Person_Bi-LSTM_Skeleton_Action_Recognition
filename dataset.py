@@ -124,6 +124,7 @@ class NTUPTDataset(Dataset):
             "joint": block["joint_data"][start:end].float(),
             "bone": block["bone_data"][start:end].float(),
             "interaction": block["interaction_data"][start:end].float(),
+            "joint_confidence": block["joint_confidence_data"][start:end].float(),
             "person_mask": block["person_mask_data"][start:end].bool(),
             "interaction_mask": block["interaction_mask_data"][start:end].bool(),
         }
@@ -169,6 +170,8 @@ class NTUPTDataset(Dataset):
             raise ValueError(f"Bad bone shape: {tuple(x['bone'].shape)}")
         if x["interaction"].shape[1:] != (51, self.interaction_channels):
             raise ValueError(f"Bad interaction shape: {tuple(x['interaction'].shape)}")
+        if x["joint_confidence"].shape[1:] != (2, 25):
+            raise ValueError(f"Bad joint confidence shape: {tuple(x['joint_confidence'].shape)}")
 
         if self.standardize:
             x = self._apply_standardization(x)
@@ -299,6 +302,7 @@ def collate_fn(
         "joint": pad_sequence([s["joint"] for s in samples], batch_first=True, padding_value=0.0),
         "bone": pad_sequence([s["bone"] for s in samples], batch_first=True, padding_value=0.0),
         "interaction": pad_sequence([s["interaction"] for s in samples], batch_first=True, padding_value=0.0),
+        "joint_confidence": pad_sequence([s["joint_confidence"] for s in samples], batch_first=True, padding_value=0.0),
         "person_mask": pad_sequence([s["person_mask"] for s in samples], batch_first=True, padding_value=False),
         "interaction_mask": pad_sequence([s["interaction_mask"] for s in samples], batch_first=True, padding_value=False),
     }

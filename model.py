@@ -4,6 +4,8 @@ import torch
 import torch.nn as nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
+from bone_feature import NTU_BONE_PAIRS
+
 
 def _masked_attention_pool(
     weighted_features: torch.Tensor,
@@ -170,10 +172,16 @@ class SelfAttentionPooling(nn.Module):
 
         return x
 
-    def forward(self, tokens: torch.Tensor, token_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        token_mask: torch.Tensor,
+        token_confidence: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        tokens:     [B, T, N, C]
-        token_mask: [B, T, N], True means valid token.
+        tokens:           [B, T, N, C]
+        token_mask:       [B, T, N], True means valid token.
+        token_confidence: [B, T, N].
 
         return:
             pooled:     [B, T, D]
@@ -186,12 +194,15 @@ class SelfAttentionPooling(nn.Module):
             raise ValueError(f"Expected {self.in_channels} channels, got {C}")
 
         token_mask = token_mask.bool()
+        token_confidence = token_confidence.to(tokens.dtype).clamp(0.0, 1.0)
         flat_tokens = tokens.reshape(B * T, N, C)
-        flat_mask = token_mask.reshape(B * T, N)
+        flat_confidence = token_confidence.reshape(B * T, N)
+        flat_mask = token_mask.reshape(B * T, N) & (flat_confidence > 0.0)
         flat_has_valid = flat_mask.any(dim=1)  # [B*T]
 
         x = self.input_proj(flat_tokens)
         x = self._add_token_identity_embeddings(x)
+        x = x * flat_confidence.unsqueeze(-1)
 
         # MultiheadAttention treats True in key_padding_mask as invalid.
         # It can produce NaN when all tokens are masked. For empty rows,
@@ -212,9 +223,11 @@ class SelfAttentionPooling(nn.Module):
 
         x = self.norm(x + self.dropout(attn_out))
 
+        pool_scores = self.pool_score(x).squeeze(-1)
+        pool_scores = pool_scores + torch.log(flat_confidence.clamp_min(1e-6))
         pooled, pool_alpha = _masked_attention_pool(
             x,
-            self.pool_score(x).squeeze(-1),
+            pool_scores,
             flat_mask,
         )
 
@@ -396,6 +409,15 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
         self.interaction_in_channels = int(interaction_in_channels)
         self.d_model = d_model
 
+        bone_parent_ids = [0] * 25
+        for joint_idx, parent_idx in NTU_BONE_PAIRS:
+            bone_parent_ids[joint_idx] = parent_idx
+        self.register_buffer(
+            "bone_parent_ids",
+            torch.tensor(bone_parent_ids, dtype=torch.long),
+            persistent=False,
+        )
+
         person_ids = [0] * 25 + [1] * 25
         local_joint_or_bone_ids = list(range(25)) + list(range(25))
 
@@ -484,12 +506,38 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
     def _sequence_mask(lengths: torch.Tensor, max_len: int) -> torch.Tensor:
         return torch.arange(max_len, device=lengths.device).unsqueeze(0) < lengths.unsqueeze(1) # [B, max_len]
 
+    def _build_token_confidence(
+        self,
+        joint_confidence: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        parent_confidence = joint_confidence.index_select(-1, self.bone_parent_ids)
+        bone_confidence = torch.minimum(joint_confidence, parent_confidence)
+
+        joint_tokens = joint_confidence.flatten(2)
+        bone_tokens = bone_confidence.flatten(2)
+
+        joint_relation = torch.minimum(
+            joint_confidence[:, :, 0],
+            joint_confidence[:, :, 1],
+        )
+        bone_relation = torch.minimum(
+            bone_confidence[:, :, 0],
+            bone_confidence[:, :, 1],
+        )
+        interaction_tokens = torch.cat(
+            [joint_relation[:, :, 0:1], joint_relation, bone_relation],
+            dim=-1,
+        )
+        return joint_tokens, bone_tokens, interaction_tokens
+
     def forward(self, batch: dict[str, torch.Tensor], lengths: torch.Tensor) -> torch.Tensor:
         joint = batch["joint"]
         bone = batch["bone"]
         interaction = batch["interaction"]
         person_mask = batch["person_mask"].bool()
         interaction_mask = batch["interaction_mask"].bool()
+        joint_confidence = batch["joint_confidence"].float().clamp(0.0, 1.0)
+        joint_confidence = joint_confidence * person_mask.unsqueeze(-1).float()
 
         B, T = joint.shape[:2]
         frame_mask = self._sequence_mask(lengths, T)
@@ -497,32 +545,40 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
         joint_tokens = joint.reshape(B, T, self.joint_num_tokens, self.joint_in_channels)
         bone_tokens = bone.reshape(B, T, self.bone_num_tokens, self.bone_in_channels)
 
-        # Joint/bone token masks: repeat each person's validity over 25 tokens.
-        person_token_mask = person_mask.unsqueeze(-1).expand(-1, -1, -1, 25) #[B, T, 2, 25]
-        person_token_mask = person_token_mask.reshape(B, T, self.joint_num_tokens) #[B, T, 50]
+        (
+            joint_token_confidence,
+            bone_token_confidence,
+            interaction_token_confidence,
+        ) = self._build_token_confidence(joint_confidence)
 
-        #Combine person mask with frame mask
-        person_token_mask = person_token_mask & frame_mask.unsqueeze(-1)
-
-        # Interaction token mask: all 51 relation tokens are valid only for true two-person frames.
-        interaction_token_mask = interaction_mask.unsqueeze(-1).expand(
-            -1,
-            -1,
-            self.interaction_num_tokens,
+        joint_token_mask = (
+            (joint_token_confidence > 0.0)
+            & frame_mask.unsqueeze(-1)
         )
-        interaction_token_mask = interaction_token_mask & frame_mask.unsqueeze(-1)
+        bone_token_mask = (
+            (bone_token_confidence > 0.0)
+            & frame_mask.unsqueeze(-1)
+        )
+        interaction_token_mask = (
+            (interaction_token_confidence > 0.0)
+            & interaction_mask.unsqueeze(-1)
+            & frame_mask.unsqueeze(-1)
+        )
 
         joint_frame, joint_token_alpha = self.joint_encoder(
             joint_tokens,
-            person_token_mask,
+            joint_token_mask,
+            joint_token_confidence,
         )
         bone_frame, bone_token_alpha = self.bone_encoder(
             bone_tokens,
-            person_token_mask,
+            bone_token_mask,
+            bone_token_confidence,
         )
         interaction_frame, interaction_token_alpha = self.interaction_encoder(
             interaction,
             interaction_token_mask,
+            interaction_token_confidence,
         )
 
         fused_frame, stream_alpha = self.stream_fusion(

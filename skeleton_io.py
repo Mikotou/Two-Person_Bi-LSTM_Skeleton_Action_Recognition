@@ -84,6 +84,7 @@ def read_two_person_xyz(file_path: Path) -> tuple[torch.Tensor, dict]:
                 body_id = int(body_info[0])
                 num_joints = int(f.readline().strip())
                 body_xyz = np.zeros((EXPECTED_JOINTS, 3), dtype=np.float32)
+                body_confidence = np.zeros((EXPECTED_JOINTS,), dtype=np.float32)
 
                 for joint_idx in range(num_joints):
                     values = f.readline().split()
@@ -91,8 +92,9 @@ def read_two_person_xyz(file_path: Path) -> tuple[torch.Tensor, dict]:
                         body_xyz[joint_idx, 0] = float(values[0])
                         body_xyz[joint_idx, 1] = float(values[1])
                         body_xyz[joint_idx, 2] = float(values[2])
+                        body_confidence[joint_idx] = int(values[11]) / 2.0
 
-                bodies.append((body_id, body_xyz))
+                bodies.append((body_id, body_xyz, body_confidence))
                 if body_id not in body_first_seen:
                     body_first_seen[body_id] = len(body_first_seen)
                 if body_id not in frame_body_ids:
@@ -107,17 +109,20 @@ def read_two_person_xyz(file_path: Path) -> tuple[torch.Tensor, dict]:
     )[:MAX_BODIES]
     body_slots = {body_id: slot for slot, body_id in enumerate(selected_body_ids)}
     frames = np.zeros((num_frames, MAX_BODIES, EXPECTED_JOINTS, 3), dtype=np.float32)
+    joint_confidence = np.zeros((num_frames, MAX_BODIES, EXPECTED_JOINTS), dtype=np.float32)
 
     for t, bodies in enumerate(frame_bodies):
-        for body_id, body_xyz in bodies:
+        for body_id, body_xyz, body_confidence in bodies:
             slot = body_slots.get(body_id)
             if slot is not None:
                 frames[t, slot] = body_xyz
+                joint_confidence[t, slot] = body_confidence
 
     info = {
         "num_frames": int(num_frames),
         "max_bodies_in_file": int(max_bodies_in_file),
         "is_single_person_only": bool(max_bodies_in_file <= 1),
         "body_ids": selected_body_ids,
+        "joint_confidence": torch.from_numpy(joint_confidence),
     }
     return torch.from_numpy(frames), info
