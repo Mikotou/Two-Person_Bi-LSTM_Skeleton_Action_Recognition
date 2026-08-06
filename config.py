@@ -5,7 +5,7 @@ SEED = 42
 DEVICE = "cpu"
 
 PROTOCOL = "ntu120_xset"  # "ntu120_xsub" or "ntu120_xset"
-DATA_VERSION = "v3.3"
+DATA_VERSION = "v3.4"
 
 CONFIG = {
     # Dataset paths.
@@ -42,7 +42,7 @@ CONFIG = {
     "lr": 1e-3,
     "weight_decay": 1e-4,
     "num_epochs": 50,
-    "early_stopping_patience": 4,
+    "early_stopping_patience": 6,
     "val_fraction": 0.10,
     "val_seed": SEED,
     "use_standardization": True,
@@ -60,7 +60,7 @@ CONFIG = {
     "best_loss_eps": 1e-6,
 
     # Output settings.
-    "save_dir": "./outputs_v3.3",
+    "save_dir": "./outputs_v3.4",
     "use_tqdm": True,
 }
 

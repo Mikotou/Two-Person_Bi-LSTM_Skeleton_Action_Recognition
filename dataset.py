@@ -168,7 +168,7 @@ class NTUPTDataset(Dataset):
             raise ValueError(f"Bad joint shape: {tuple(x['joint'].shape)}")
         if x["bone"].shape[1:] != (2, 25, self.bone_channels):
             raise ValueError(f"Bad bone shape: {tuple(x['bone'].shape)}")
-        if x["interaction"].shape[1:] != (51, self.interaction_channels):
+        if x["interaction"].shape[1:] != (52, self.interaction_channels):
             raise ValueError(f"Bad interaction shape: {tuple(x['interaction'].shape)}")
         if x["joint_confidence"].shape[1:] != (2, 25):
             raise ValueError(f"Bad joint confidence shape: {tuple(x['joint_confidence'].shape)}")

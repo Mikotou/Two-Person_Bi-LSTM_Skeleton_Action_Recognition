@@ -58,7 +58,11 @@ def build_features(
     person_mask = two_person_valid_mask(raw_x)
     joint, joint_xyz = build_joint_stream(raw_x, person_mask)
     bone = build_bone_stream(joint_xyz, person_mask, compute_velocity)
-    interaction, interaction_mask = build_interaction_stream(raw_x, person_mask)
+    interaction, interaction_mask = build_interaction_stream(
+        raw_x,
+        person_mask,
+        joint_confidence,
+    )
 
     return {
         "joint": joint.contiguous(),
@@ -75,7 +79,7 @@ def empty_block() -> dict[str, torch.Tensor]:
     return {
         "joint_data": torch.empty((0, 2, 25, JOINT_DIM), dtype=torch.float32),
         "bone_data": torch.empty((0, 2, 25, BONE_DIM), dtype=torch.float32),
-        "interaction_data": torch.empty((0, 51, INTERACTION_DIM), dtype=torch.float32),
+        "interaction_data": torch.empty((0, 52, INTERACTION_DIM), dtype=torch.float32),
         "joint_confidence_data": torch.empty((0, 2, 25), dtype=torch.float32),
         "person_mask_data": torch.empty((0, 2), dtype=torch.bool),
         "interaction_mask_data": torch.empty((0,), dtype=torch.bool),
@@ -253,13 +257,13 @@ def prepare_official_dataset() -> None:
         "feature_shapes": {
             "joint": ["T", 2, 25, JOINT_DIM],
             "bone": ["T", 2, 25, BONE_DIM],
-            "interaction": ["T", 51, INTERACTION_DIM],
+            "interaction": ["T", 52, INTERACTION_DIM],
             "joint_confidence": ["T", 2, 25],
         },
         "feature_description": {
             "joint": "xyz + velocity",
             "bone": "bone vector + length + velocity + adjacent cosine",
-            "interaction": "relative vector + distance + velocity + extra",
+            "interaction": "relative vector + distance + velocity + extra + relative orientation token",
             "joint_confidence": "NTU tracking state mapped to 0.0, 0.5, 1.0",
             "note": "no acceleration; large blocks; normal global shuffle during training",
         },

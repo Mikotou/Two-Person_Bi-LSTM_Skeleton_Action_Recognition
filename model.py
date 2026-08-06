@@ -5,6 +5,7 @@ import torch.nn as nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 from bone_feature import NTU_BONE_PAIRS
+from interaction_feature import compute_relative_orientation_confidence
 
 
 def _masked_attention_pool(
@@ -403,7 +404,7 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
 
         self.joint_num_tokens = 2 * 25
         self.bone_num_tokens = 2 * 25
-        self.interaction_num_tokens = 1 + 25 + 25
+        self.interaction_num_tokens = 1 + 25 + 25 + 1
         self.joint_in_channels = int(joint_in_channels)
         self.bone_in_channels = int(bone_in_channels)
         self.interaction_in_channels = int(interaction_in_channels)
@@ -425,8 +426,9 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
         #   token 0: root-to-root relation
         #   tokens 1..25: corresponding joint relations
         #   tokens 26..50: corresponding bone relations
-        interaction_local_ids = [0] + list(range(25)) + list(range(25))
-        interaction_type_ids = [0] + [1] * 25 + [2] * 25
+        #   token 51: relative body orientation
+        interaction_local_ids = [0] + list(range(25)) + list(range(25)) + [0]
+        interaction_type_ids = [0] + [1] * 25 + [2] * 25 + [3]
 
         self.joint_encoder = SelfAttentionPooling(
             in_channels=self.joint_in_channels,
@@ -461,7 +463,7 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
             local_ids=interaction_local_ids,
             local_num_embeddings=25,
             type_ids=interaction_type_ids,
-            type_num_embeddings=3,
+            type_num_embeddings=4,
         )
 
         self.stream_fusion = StreamSelfAttentionFusion(
@@ -524,8 +526,16 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
             bone_confidence[:, :, 0],
             bone_confidence[:, :, 1],
         )
+        orientation_relation = compute_relative_orientation_confidence(
+            joint_confidence
+        )
         interaction_tokens = torch.cat(
-            [joint_relation[:, :, 0:1], joint_relation, bone_relation],
+            [
+                joint_relation[:, :, 0:1],
+                joint_relation,
+                bone_relation,
+                orientation_relation,
+            ],
             dim=-1,
         )
         return joint_tokens, bone_tokens, interaction_tokens
