@@ -1,3 +1,4 @@
+import sys
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
@@ -16,6 +17,7 @@ TQDM_STYLE = {
     "colour": "green",
     "bar_format": "{desc} {n_fmt}/{total_fmt} {bar:28} {elapsed}<{remaining} {rate_inv_fmt}{postfix}",
 }
+ORIENTATION_TOKENS = 4
 
 
 def stream_channels(dataset_obj: dict[str, Any], name: str, default: int) -> int:
@@ -58,19 +60,12 @@ class NTUPTDataset(Dataset):
         self,
         dataset_obj: dict[str, Any],
         indices: Iterable[int],
-        standardize: bool = False,
-        standardization_stats: dict | None = None,
     ) -> None:
-        self.dataset_obj = dataset_obj
         self.indices = list(indices)
-        self.standardize = bool(standardize)
-        self.standardization_stats = standardization_stats
         self.storage_format = dataset_obj.get("storage_format")
 
         if self.storage_format != "sharded_blocks":
             raise ValueError("This Dataset only supports sharded_blocks.")
-        if self.standardize and self.standardization_stats is None:
-            raise ValueError("standardize=True needs standardization_stats.")
 
         self.index_map = dataset_obj["index_map"]
         self.shard_root = Path(dataset_obj["shard_root"])
@@ -82,6 +77,9 @@ class NTUPTDataset(Dataset):
         self.joint_channels = stream_channels(dataset_obj, "joint", 6)
         self.bone_channels = stream_channels(dataset_obj, "bone", 8)
         self.interaction_channels = stream_channels(dataset_obj, "interaction", 8)
+        self.orientation_channels = int(
+            dataset_obj["feature_shapes"]["orientation"][-1]
+        )
 
     def __getstate__(self) -> dict[str, Any]:
         """Do not copy cached data into workers."""
@@ -119,44 +117,21 @@ class NTUPTDataset(Dataset):
         local_idx = int(local_idx)
         start = int(block["offsets"][local_idx].item())
         end = int(block["offsets"][local_idx + 1].item())
+        person_mask = block["person_mask_data"][start:end].bool()
 
         x = {
             "joint": block["joint_data"][start:end].float(),
             "bone": block["bone_data"][start:end].float(),
             "interaction": block["interaction_data"][start:end].float(),
+            "orientation": block["orientation_data"][start:end].float(),
             "joint_confidence": block["joint_confidence_data"][start:end].float(),
-            "person_mask": block["person_mask_data"][start:end].bool(),
-            "interaction_mask": block["interaction_mask_data"][start:end].bool(),
+            "person_mask": person_mask,
+            "interaction_mask": person_mask[:, 0] & person_mask[:, 1],
+            "orientation_mask": block["orientation_mask_data"][start:end].bool(),
         }
-        length = int(block["lengths"][local_idx].item())
+        length = end - start
         label = int(block["labels"][local_idx].item())
         return x, length, label
-
-    def _standardize_stream(
-        self,
-        tensor: torch.Tensor,
-        stats: dict,
-        shape: tuple[int, ...],
-    ) -> torch.Tensor:
-        mean = stats["mean"].to(tensor.device, tensor.dtype).view(*shape)
-        std = stats["std"].to(tensor.device, tensor.dtype).view(*shape)
-        return (tensor - mean) / std.clamp_min(1e-6)
-
-    def _apply_standardization(self, x: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Apply train-only mean/std."""
-        stats = self.standardization_stats
-        x = dict(x)
-
-        x["joint"] = self._standardize_stream(x["joint"], stats["joint"], (1, 1, 1, -1))
-        x["bone"] = self._standardize_stream(x["bone"], stats["bone"], (1, 1, 1, -1))
-        x["interaction"] = self._standardize_stream(x["interaction"], stats["interaction"], (1, 1, -1))
-
-        person_valid = x["person_mask"].float().unsqueeze(-1).unsqueeze(-1)
-        interaction_valid = x["interaction_mask"].float().unsqueeze(-1).unsqueeze(-1)
-        x["joint"] = x["joint"] * person_valid
-        x["bone"] = x["bone"] * person_valid
-        x["interaction"] = x["interaction"] * interaction_valid
-        return x
 
     def __getitem__(self, pos: int) -> tuple[dict[str, torch.Tensor], int, int]:
         sample_index = int(self.indices[pos])
@@ -168,13 +143,15 @@ class NTUPTDataset(Dataset):
             raise ValueError(f"Bad joint shape: {tuple(x['joint'].shape)}")
         if x["bone"].shape[1:] != (2, 25, self.bone_channels):
             raise ValueError(f"Bad bone shape: {tuple(x['bone'].shape)}")
-        if x["interaction"].shape[1:] != (52, self.interaction_channels):
+        if x["interaction"].shape[1:] != (51, self.interaction_channels):
             raise ValueError(f"Bad interaction shape: {tuple(x['interaction'].shape)}")
+        if x["orientation"].shape[1:] != (ORIENTATION_TOKENS, self.orientation_channels):
+            raise ValueError(f"Bad orientation shape: {tuple(x['orientation'].shape)}")
         if x["joint_confidence"].shape[1:] != (2, 25):
             raise ValueError(f"Bad joint confidence shape: {tuple(x['joint_confidence'].shape)}")
+        if x["orientation_mask"].shape[1:] != (ORIENTATION_TOKENS,):
+            raise ValueError(f"Bad orientation mask shape: {tuple(x['orientation_mask'].shape)}")
 
-        if self.standardize:
-            x = self._apply_standardization(x)
         return x, length, label
 
 
@@ -183,6 +160,14 @@ def _empty_stats(channels: int) -> dict[str, torch.Tensor | int]:
         "sum": torch.zeros(channels, dtype=torch.float64),
         "sq_sum": torch.zeros(channels, dtype=torch.float64),
         "count": 0,
+    }
+
+
+def _empty_orientation_stats(tokens: int, channels: int) -> dict[str, torch.Tensor]:
+    return {
+        "sum": torch.zeros((tokens, channels), dtype=torch.float64),
+        "sq_sum": torch.zeros((tokens, channels), dtype=torch.float64),
+        "count": torch.zeros((tokens,), dtype=torch.long),
     }
 
 
@@ -203,6 +188,24 @@ def _finish_stats(acc: dict[str, torch.Tensor | int], name: str) -> dict[str, to
     return {"mean": mean.float(), "std": std.float().clamp_min(1e-6), "count": count}
 
 
+def _finish_orientation_stats(
+    acc: dict[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    count = acc["count"].long()
+    denominator = count.clamp_min(1).double().unsqueeze(-1)
+    mean = acc["sum"] / denominator
+    var = acc["sq_sum"] / denominator - mean.pow(2)
+    std = torch.sqrt(var.clamp_min(1e-12))
+    empty = count == 0
+    mean[empty] = 0.0
+    std[empty] = 1.0
+    return {
+        "mean": mean.float(),
+        "std": std.float().clamp_min(1e-6),
+        "count": count,
+    }
+
+
 def _add_sample_stats(
     x: dict[str, torch.Tensor],
     joint_c: int,
@@ -211,6 +214,7 @@ def _add_sample_stats(
     joint_acc: dict[str, torch.Tensor | int],
     bone_acc: dict[str, torch.Tensor | int],
     inter_acc: dict[str, torch.Tensor | int],
+    orientation_acc: dict[str, torch.Tensor],
 ) -> None:
     """Add one sample to mean/std counters."""
     person_valid = x["person_mask"].bool()
@@ -231,6 +235,15 @@ def _add_sample_stats(
         inter_acc["sq_sum"] += inter_vals.pow(2).sum(0)
         inter_acc["count"] += int(inter_vals.shape[0])
 
+    orientation_mask = x["orientation_mask"].bool()
+    orientation_vals = x["orientation"].double()
+    orientation_valid = orientation_mask.unsqueeze(-1)
+    orientation_acc["sum"] += (orientation_vals * orientation_valid).sum(0)
+    orientation_acc["sq_sum"] += (
+        orientation_vals.pow(2) * orientation_valid
+    ).sum(0)
+    orientation_acc["count"] += orientation_mask.sum(0).long()
+
 
 def compute_stream_standardization_stats(
     dataset_obj: dict[str, Any],
@@ -241,16 +254,22 @@ def compute_stream_standardization_stats(
     joint_c = stream_channels(dataset_obj, "joint", 6)
     bone_c = stream_channels(dataset_obj, "bone", 8)
     inter_c = stream_channels(dataset_obj, "interaction", 8)
+    orientation_shape = dataset_obj["feature_shapes"]["orientation"]
+    orientation_tokens = int(orientation_shape[-2])
+    orientation_c = int(orientation_shape[-1])
+    if orientation_tokens != ORIENTATION_TOKENS:
+        raise ValueError(f"Expected {ORIENTATION_TOKENS} orientation tokens, got {orientation_tokens}")
 
     by_shard = defaultdict(list)
     for sample_index in train_indices:
         shard_idx, local_idx = dataset_obj["index_map"][int(sample_index)]
         by_shard[int(shard_idx)].append(int(local_idx))
 
-    # accumulators for 3 streams
+    # accumulators for 4 streams
     joint_acc = _empty_stats(joint_c)
     bone_acc = _empty_stats(bone_c)
     inter_acc = _empty_stats(inter_c)
+    orientation_acc = _empty_orientation_stats(orientation_tokens, orientation_c)
 
     iterator = sorted(by_shard.items())
     if use_tqdm:
@@ -275,7 +294,16 @@ def compute_stream_standardization_stats(
 
         for local_idx in local_indices:
             x, _, _ = NTUPTDataset.slice_block(block, local_idx)
-            _add_sample_stats(x, joint_c, bone_c, inter_c, joint_acc, bone_acc, inter_acc)
+            _add_sample_stats(
+                x,
+                joint_c,
+                bone_c,
+                inter_c,
+                joint_acc,
+                bone_acc,
+                inter_acc,
+                orientation_acc,
+            )
 
         # delete temp files
         if preloaded_blocks is None:
@@ -285,11 +313,15 @@ def compute_stream_standardization_stats(
         "joint": _finish_stats(joint_acc, "joint"),
         "bone": _finish_stats(bone_acc, "bone"),
         "interaction": _finish_stats(inter_acc, "interaction"),
+        "orientation": _finish_orientation_stats(orientation_acc),
     }
 
     print("\nStandardization stats:")
     for name, item in stats.items():
-        print(f"  {name}: count={item['count']} | channels={item['mean'].numel()}")
+        count = item["count"]
+        if isinstance(count, torch.Tensor):
+            count = count.tolist()
+        print(f"  {name}: count={count} | channels={item['mean'].numel()}")
     return stats
 
 
@@ -302,11 +334,86 @@ def collate_fn(
         "joint": pad_sequence([s["joint"] for s in samples], batch_first=True, padding_value=0.0),
         "bone": pad_sequence([s["bone"] for s in samples], batch_first=True, padding_value=0.0),
         "interaction": pad_sequence([s["interaction"] for s in samples], batch_first=True, padding_value=0.0),
+        "orientation": pad_sequence([s["orientation"] for s in samples], batch_first=True, padding_value=0.0),
         "joint_confidence": pad_sequence([s["joint_confidence"] for s in samples], batch_first=True, padding_value=0.0),
         "person_mask": pad_sequence([s["person_mask"] for s in samples], batch_first=True, padding_value=False),
         "interaction_mask": pad_sequence([s["interaction_mask"] for s in samples], batch_first=True, padding_value=False),
+        "orientation_mask": pad_sequence([s["orientation_mask"] for s in samples], batch_first=True, padding_value=False),
     }
     return padded, torch.tensor(lengths, dtype=torch.long), torch.tensor(labels, dtype=torch.long)
+
+
+class LengthBucketBatchSampler(BatchSampler):
+    def __init__(
+        self,
+        dataset: NTUPTDataset,
+        batch_size: int,
+        shuffle: bool,
+        bucket_size_multiplier: int = 20,
+        drop_last: bool = False,
+        seed: int = 42,
+    ) -> None:
+        self.batch_size = int(batch_size)
+        self.shuffle = bool(shuffle)
+        self.bucket_size = self.batch_size * max(1, int(bucket_size_multiplier))
+        self.drop_last = bool(drop_last)
+        self.seed = int(seed)
+        self.epoch = 0
+        self.lengths = [0] * len(dataset)
+
+        positions_by_shard = defaultdict(list)
+        for pos, sample_index in enumerate(dataset.indices):
+            shard_idx, local_idx = dataset.index_map[int(sample_index)]
+            positions_by_shard[int(shard_idx)].append((int(pos), int(local_idx)))
+
+        for shard_idx, items in positions_by_shard.items():
+            offsets = dataset._load_shard(shard_idx)["offsets"]
+            local_indices = torch.tensor(
+                [local_idx for _, local_idx in items],
+                dtype=torch.long,
+            )
+            lengths = (
+                offsets.index_select(0, local_indices + 1)
+                - offsets.index_select(0, local_indices)
+            ).tolist()
+            for (pos, _), length in zip(items, lengths):
+                self.lengths[pos] = int(length)
+
+    def __iter__(self) -> Iterator[list[int]]:
+        generator = torch.Generator()
+        generator.manual_seed(self.seed + self.epoch)
+        self.epoch += 1
+
+        if self.shuffle:
+            positions = torch.randperm(len(self.lengths), generator=generator).tolist()
+            batches = []
+            for start in range(0, len(positions), self.bucket_size):
+                bucket = positions[start : start + self.bucket_size]
+                bucket.sort(key=self.lengths.__getitem__, reverse=True)
+                for batch_start in range(0, len(bucket), self.batch_size):
+                    batch = bucket[batch_start : batch_start + self.batch_size]
+                    if len(batch) == self.batch_size or not self.drop_last:
+                        batches.append(batch)
+
+            order = torch.randperm(len(batches), generator=generator).tolist()
+            for batch_idx in order:
+                yield batches[batch_idx]
+            return
+
+        positions = sorted(
+            range(len(self.lengths)),
+            key=self.lengths.__getitem__,
+            reverse=True,
+        )
+        for start in range(0, len(positions), self.batch_size):
+            batch = positions[start : start + self.batch_size]
+            if len(batch) == self.batch_size or not self.drop_last:
+                yield batch
+
+    def __len__(self) -> int:
+        if self.drop_last:
+            return len(self.lengths) // self.batch_size
+        return (len(self.lengths) + self.batch_size - 1) // self.batch_size
 
 
 class ShardBatchSampler(BatchSampler):
@@ -320,7 +427,6 @@ class ShardBatchSampler(BatchSampler):
         drop_last: bool = False,
         seed: int = 42,
     ) -> None:
-        self.dataset = dataset
         self.batch_size = int(batch_size)
         self.shuffle = bool(shuffle)
         self.drop_last = bool(drop_last)
@@ -392,8 +498,28 @@ def build_dataloader(
         kwargs["prefetch_factor"] = int(config.get("prefetch_factor", 2))
         if config.get("use_spawn_context", False):
             kwargs["multiprocessing_context"] = "spawn"
+        elif sys.platform.startswith("linux"):
+            kwargs["multiprocessing_context"] = "fork"
 
-    if config.get("use_shard_batch_sampler", False):
+    use_length_buckets = bool(config.get("use_length_bucket_sampler", True))
+    use_shard_batches = bool(config.get("use_shard_batch_sampler", False))
+    if use_length_buckets and use_shard_batches:
+        raise ValueError("Length-bucket and shard batch samplers cannot both be enabled.")
+
+    if use_length_buckets:
+        sampler = LengthBucketBatchSampler(
+            dataset=dataset,
+            batch_size=int(config["batch_size"]),
+            shuffle=shuffle,
+            bucket_size_multiplier=int(
+                config.get("length_bucket_size_multiplier", 20)
+            ),
+            drop_last=False,
+            seed=int(config.get("val_seed", 42)),
+        )
+        return DataLoader(dataset, batch_sampler=sampler, **kwargs)
+
+    if use_shard_batches:
         sampler = ShardBatchSampler(
             dataset=dataset,
             batch_size=int(config["batch_size"]),

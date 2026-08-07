@@ -5,8 +5,8 @@ import torch
 from config import CONFIG, DEVICE, SEED, ensure_output_dirs, get_protocol_output_dir
 from data_utils import (
     load_preprocessed_metadata,
+    protocol_group_train_val_split,
     set_seed,
-    stratified_train_val_split,
     worker_init_fn,
 )
 from dataset import (
@@ -16,8 +16,15 @@ from dataset import (
     preload_all_shards,
 )
 from engine import train_model
-from model import ThreeStreamsSelfAttention_BiLSTM_Classifier
-from plots import plot_training_history
+from model import FourStreamsSelfAttention_BiLSTM_Classifier
+from plots import (
+    plot_action_group_accuracy_history,
+    plot_normalized_confusion_matrix,
+    plot_training_history,
+    save_action_group_metrics_csv,
+    save_normalized_confusion_matrix_csv,
+)
+from skeleton_io import NTU120_TWO_PERSON_ACTION_IDS
 
 
 def main() -> None:
@@ -39,29 +46,46 @@ def main() -> None:
 
     dataset_obj["shard_cache_size"] = int(CONFIG.get("shard_cache_size", 2))
 
-    feature_shapes = dataset_obj.get("feature_shapes", {})
-    joint_channels = int(feature_shapes.get("joint", ["T", 2, 25, 6])[-1])
-    bone_channels = int(feature_shapes.get("bone", ["T", 2, 25, 8])[-1])
-    interaction_channels = int(feature_shapes.get("interaction", ["T", 51, 8])[-1])
+    feature_shapes = dataset_obj["feature_shapes"]
+    joint_channels = int(feature_shapes["joint"][-1])
+    bone_channels = int(feature_shapes["bone"][-1])
+    interaction_tokens = int(feature_shapes["interaction"][-2])
+    interaction_channels = int(feature_shapes["interaction"][-1])
+    orientation_tokens = int(feature_shapes["orientation"][-2])
+    orientation_channels = int(feature_shapes["orientation"][-1])
 
-    expected_channels = (6, 8, 8)
-    actual_channels = (joint_channels, bone_channels, interaction_channels)
-    if actual_channels != expected_channels:
+    expected_channels = (6, 8, 8, 4)
+    actual_channels = (
+        joint_channels,
+        bone_channels,
+        interaction_channels,
+        orientation_channels,
+    )
+    expected_tokens = (51, 4)
+    actual_tokens = (interaction_tokens, orientation_tokens)
+    if actual_channels != expected_channels or actual_tokens != expected_tokens:
         raise ValueError(
             "This no-acc project expects feature channels "
-            f"joint/bone/interaction={expected_channels}, but got {actual_channels}. "
+            f"joint/bone/interaction/orientation={expected_channels}, "
+            f"but got {actual_channels}; interaction/orientation tokens "
+            f"should be {expected_tokens}, but got {actual_tokens}. "
             "Please rerun python data_preprocess.py with this code."
         )
 
     if CONFIG.get("preload_shards", True):
         print("\nPreload mode: ON")
-        print("Use train_num_workers=0 and eval_num_workers=0 to avoid copying large tensors.")
+        print("Linux fork workers share read-only preloaded blocks by copy-on-write.")
         preload_all_shards(dataset_obj, show_progress=CONFIG.get("use_tqdm", True))
 
     output_dir = get_protocol_output_dir(CONFIG["save_dir"], protocol)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    train_indices, val_indices = stratified_train_val_split(
+    (
+        train_indices,
+        val_indices,
+        val_group_name,
+        val_group_ids,
+    ) = protocol_group_train_val_split(
         dataset_obj=dataset_obj,
         train_indices=official_train_indices,
         val_fraction=CONFIG["val_fraction"],
@@ -72,10 +96,21 @@ def main() -> None:
     print(f"Official train samples: {len(official_train_indices)}")
     print(f"Actual train samples: {len(train_indices)}")
     print(f"Validation samples: {len(val_indices)}")
+    print(f"Validation {val_group_name} IDs: {val_group_ids}")
     print(f"Official test samples: {len(official_test_indices)}")
     print(f"Classes: {num_classes}")
     print(f"Feature channels: joint={joint_channels}, bone={bone_channels}, interaction={interaction_channels}")
-    print(f"Global random batches: {not CONFIG.get('use_shard_batch_sampler', False)}")
+    if CONFIG.get("use_length_bucket_sampler", True):
+        print("Batch sampler: length-bucket")
+    elif CONFIG.get("use_shard_batch_sampler", False):
+        print("Batch sampler: shard-local")
+    else:
+        print("Batch sampler: global random")
+    print(
+        f"DataLoader workers: train={CONFIG['train_num_workers']} | "
+        f"eval={CONFIG['eval_num_workers']} | "
+        f"prefetch={CONFIG['prefetch_factor']}"
+    )
 
     standardization_stats = None
     if CONFIG["use_standardization"]:
@@ -88,23 +123,21 @@ def main() -> None:
     train_dataset = NTUPTDataset(
         dataset_obj=dataset_obj,
         indices=train_indices,
-        standardize=CONFIG["use_standardization"],
-        standardization_stats=standardization_stats,
     )
     val_dataset = NTUPTDataset(
         dataset_obj=dataset_obj,
         indices=val_indices,
-        standardize=CONFIG["use_standardization"],
-        standardization_stats=standardization_stats,
     )
     test_dataset = NTUPTDataset(
         dataset_obj=dataset_obj,
         indices=official_test_indices,
-        standardize=CONFIG["use_standardization"],
-        standardization_stats=standardization_stats,
     )
 
-    init_worker = partial(worker_init_fn, seed=SEED)
+    init_worker = partial(
+        worker_init_fn,
+        seed=SEED,
+        num_threads=CONFIG.get("dataloader_worker_threads", 1),
+    )
     train_cfg = {**CONFIG, "num_workers": int(CONFIG.get("train_num_workers", 0))}
     eval_cfg = {**CONFIG, "num_workers": int(CONFIG.get("eval_num_workers", 0))}
 
@@ -130,7 +163,7 @@ def main() -> None:
         worker_init=init_worker,
     )
 
-    model = ThreeStreamsSelfAttention_BiLSTM_Classifier(
+    model = FourStreamsSelfAttention_BiLSTM_Classifier(
         hidden_size=CONFIG["hidden_size"],
         num_layers=CONFIG["num_layers"],
         num_classes=num_classes,
@@ -142,18 +175,34 @@ def main() -> None:
         joint_in_channels=joint_channels,
         bone_in_channels=bone_channels,
         interaction_in_channels=interaction_channels,
+        orientation_in_channels=orientation_channels,
     ).to(device)
 
     print(model)
 
-    model, history, best_val_acc, final_test_loss, final_test_acc = train_model(
+    two_person_class_ids = sorted(
+        action_to_class[action_id]
+        for action_id in NTU120_TWO_PERSON_ACTION_IDS
+    )
+
+    (
+        model,
+        history,
+        best_val_acc,
+        final_test_loss,
+        final_test_acc,
+        test_metrics,
+    ) = train_model(
         model=model,
         train_loader=train_loader,
         val_loader=val_loader,
         test_loader=test_loader,
+        num_classes=num_classes,
+        two_person_class_ids=two_person_class_ids,
         num_epochs=CONFIG["num_epochs"],
         lr=CONFIG["lr"],
         weight_decay=CONFIG["weight_decay"],
+        standardization_stats=standardization_stats,
         early_stopping_patience=CONFIG["early_stopping_patience"],
         device=device,
         use_tqdm=CONFIG["use_tqdm"],
@@ -172,6 +221,27 @@ def main() -> None:
     print(f"Final official test Top-1: {final_test_acc:.4f}")
 
     plot_training_history(history, save_path=str(output_dir / "training_history.png"))
+    plot_action_group_accuracy_history(
+        history,
+        output_dir / "action_group_accuracy_history.png",
+    )
+    plot_normalized_confusion_matrix(
+        test_metrics["normalized_confusion_matrix"],
+        class_to_action,
+        output_dir / "normalized_confusion_matrix.png",
+    )
+    save_normalized_confusion_matrix_csv(
+        test_metrics["normalized_confusion_matrix"],
+        class_to_action,
+        output_dir / "normalized_confusion_matrix.csv",
+    )
+    save_action_group_metrics_csv(
+        final_test_acc,
+        test_metrics,
+        num_classes,
+        len(NTU120_TWO_PERSON_ACTION_IDS),
+        output_dir / "official_test_group_metrics.csv",
+    )
 
     save_payload = {
         "model_state_dict": model.state_dict(),
@@ -186,8 +256,14 @@ def main() -> None:
         "best_epoch": history.get("best_epoch"),
         "final_official_test_loss": final_test_loss,
         "final_official_test_acc": final_test_acc,
+        "final_official_test_single_person_acc": test_metrics["single_person_acc"],
+        "final_official_test_two_person_acc": test_metrics["two_person_acc"],
+        "final_official_test_single_person_samples": test_metrics["single_person_samples"],
+        "final_official_test_two_person_samples": test_metrics["two_person_samples"],
+        "official_test_confusion_matrix": test_metrics["confusion_matrix"],
+        "two_person_action_ids": sorted(NTU120_TWO_PERSON_ACTION_IDS),
         "history": history,
-        "model_name": "ThreeStreamsSelfAttention_BiLSTM_Classifier",
+        "model_name": "FourStreamsSelfAttention_BiLSTM_Classifier",
     }
 
     save_path = output_dir / f"two_person_bilstm_{protocol}.pth"

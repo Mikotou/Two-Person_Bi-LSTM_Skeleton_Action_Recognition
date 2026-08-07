@@ -36,14 +36,31 @@ def _body_orientation_confidence(
     return orientation_confidence, up_confidence, shoulder_confidence, hip_confidence
 
 
-def compute_relative_orientation_confidence(
+def compute_orientation_token_confidence(
     joint_confidence: torch.Tensor,
 ) -> torch.Tensor:
-    orientation_confidence, _, _, _ = _body_orientation_confidence(joint_confidence)
-    return torch.minimum(
-        orientation_confidence[..., 0],
-        orientation_confidence[..., 1],
-    ).unsqueeze(-1)
+    orientation_confidence, up_confidence, _, _ = _body_orientation_confidence(
+        joint_confidence
+    )
+    person1_confidence = orientation_confidence[..., 0]
+    person2_confidence = orientation_confidence[..., 1]
+    line_confidence = torch.minimum(
+        up_confidence[..., 0],
+        up_confidence[..., 1],
+    )
+    relative_confidence = torch.minimum(
+        person1_confidence,
+        person2_confidence,
+    )
+    return torch.stack(
+        [
+            person1_confidence,
+            person2_confidence,
+            line_confidence,
+            relative_confidence,
+        ],
+        dim=-1,
+    )
 
 
 def _build_body_orientation(
@@ -72,21 +89,56 @@ def _build_body_orientation(
     return forward, up, center, up_confidence
 
 
+def _direction_change(
+    direction: torch.Tensor,
+    up_reference: torch.Tensor,
+    valid_mask: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    turn_cos = torch.ones(
+        (*direction.shape[:-1], 1),
+        dtype=direction.dtype,
+        device=direction.device,
+    )
+    turn_sin = torch.zeros_like(turn_cos)
+
+    if direction.shape[0] > 1:
+        pair_mask = valid_mask[1:] & valid_mask[:-1]
+        current = direction[1:]
+        previous = direction[:-1]
+        pair_cos = (previous * current).sum(dim=-1, keepdim=True)
+        pair_sin = (
+            torch.cross(previous, current, dim=-1) * up_reference[1:]
+        ).sum(dim=-1, keepdim=True)
+        turn_cos[1:] = torch.where(pair_mask.unsqueeze(-1), pair_cos, turn_cos[1:])
+        turn_sin[1:] = torch.where(pair_mask.unsqueeze(-1), pair_sin, turn_sin[1:])
+
+    turn_cos[~valid_mask] = 0.0
+    turn_sin[~valid_mask] = 0.0
+    return turn_cos.clamp(-1.0, 1.0), turn_sin.clamp(-1.0, 1.0)
+
+
+def _horizontal_projection(
+    vector: torch.Tensor,
+    up_reference: torch.Tensor,
+) -> torch.Tensor:
+    return vector - (
+        (vector * up_reference).sum(dim=-1, keepdim=True) * up_reference
+    )
+
+
 def _project_horizontal(
     vector: torch.Tensor,
     up_reference: torch.Tensor,
 ) -> torch.Tensor:
-    projection = vector - (
-        (vector * up_reference).sum(dim=-1, keepdim=True) * up_reference
-    )
-    return _normalize_vector(projection)
+    return _normalize_vector(_horizontal_projection(vector, up_reference))
 
 
-def _build_orientation_token(
+def build_orientation_stream(
     raw_x: torch.Tensor,
+    person_mask: torch.Tensor,
     joint_confidence: torch.Tensor,
-    interaction_mask: torch.Tensor,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
+    interaction_mask = person_mask[:, 0] & person_mask[:, 1]
     forward1, up1, center1, up_confidence1 = _build_body_orientation(
         raw_x[:, 0],
         joint_confidence[:, 0],
@@ -100,37 +152,95 @@ def _build_orientation_token(
         up1 * up_confidence1.unsqueeze(-1)
         + up2 * up_confidence2.unsqueeze(-1)
     )
-    direction12 = _project_horizontal(center2 - center1, up_reference)
+    horizontal_delta = _horizontal_projection(center2 - center1, up_reference)
+    distance = torch.linalg.norm(horizontal_delta, dim=-1, keepdim=True)
+    direction12 = _normalize_vector(horizontal_delta)
+    right12 = _normalize_vector(
+        torch.cross(up_reference, direction12, dim=-1)
+    )
     forward1 = _project_horizontal(forward1, up_reference)
     forward2 = _project_horizontal(forward2, up_reference)
 
-    face1 = (forward1 * direction12).sum(dim=-1, keepdim=True)
-    face2 = (forward2 * -direction12).sum(dim=-1, keepdim=True)
-    alignment = (forward1 * forward2).sum(dim=-1, keepdim=True)
-    yaw_sin = (
-        torch.cross(forward1, forward2, dim=-1) * up_reference
-    ).sum(dim=-1, keepdim=True)
-
-    orientation = torch.cat([face1, face2, alignment, yaw_sin], dim=-1)
-    orientation = orientation.clamp(min=-1.0, max=1.0)
-    orientation_confidence = compute_relative_orientation_confidence(
-        joint_confidence
-    ).squeeze(-1)
-    orientation_mask = (
+    token_confidence = compute_orientation_token_confidence(joint_confidence)
+    common_mask = (
         interaction_mask
-        & (orientation_confidence > 0.0)
         & (up_reference.abs().sum(dim=-1) > 0.0)
         & (direction12.abs().sum(dim=-1) > 0.0)
-        & (forward1.abs().sum(dim=-1) > 0.0)
-        & (forward2.abs().sum(dim=-1) > 0.0)
+        & (right12.abs().sum(dim=-1) > 0.0)
     )
-    orientation_velocity = compute_velocity(orientation, orientation_mask)
-    orientation_token = torch.cat(
-        [orientation, orientation_velocity],
+    person1_mask = (
+        common_mask
+        & (forward1.abs().sum(dim=-1) > 0.0)
+        & (token_confidence[:, 0] > 0.0)
+    )
+    person2_mask = (
+        common_mask
+        & (forward2.abs().sum(dim=-1) > 0.0)
+        & (token_confidence[:, 1] > 0.0)
+    )
+    line_mask = common_mask & (token_confidence[:, 2] > 0.0)
+    relative_mask = (
+        person1_mask
+        & person2_mask
+        & (token_confidence[:, 3] > 0.0)
+    )
+
+    person1_static = torch.cat(
+        [
+            (forward1 * direction12).sum(dim=-1, keepdim=True),
+            (forward1 * right12).sum(dim=-1, keepdim=True),
+        ],
         dim=-1,
-    ).unsqueeze(1)
-    orientation_token[~orientation_mask] = 0.0
-    return orientation_token.contiguous()
+    ).clamp(-1.0, 1.0)
+    person2_static = torch.cat(
+        [
+            (forward2 * -direction12).sum(dim=-1, keepdim=True),
+            (forward2 * -right12).sum(dim=-1, keepdim=True),
+        ],
+        dim=-1,
+    ).clamp(-1.0, 1.0)
+    relative_static = torch.cat(
+        [
+            (forward1 * forward2).sum(dim=-1, keepdim=True),
+            (
+                torch.cross(forward1, forward2, dim=-1) * up_reference
+            ).sum(dim=-1, keepdim=True),
+        ],
+        dim=-1,
+    ).clamp(-1.0, 1.0)
+    turn_cos, turn_sin = _direction_change(
+        direction12,
+        up_reference,
+        line_mask,
+    )
+
+    person1_token = torch.cat(
+        [person1_static, compute_velocity(person1_static, person1_mask)],
+        dim=-1,
+    )
+    person2_token = torch.cat(
+        [person2_static, compute_velocity(person2_static, person2_mask)],
+        dim=-1,
+    )
+    line_token = torch.cat(
+        [distance, compute_velocity(distance, line_mask), turn_cos, turn_sin],
+        dim=-1,
+    )
+    relative_token = torch.cat(
+        [relative_static, compute_velocity(relative_static, relative_mask)],
+        dim=-1,
+    )
+
+    orientation_mask = torch.stack(
+        [person1_mask, person2_mask, line_mask, relative_mask],
+        dim=-1,
+    )
+    orientation = torch.stack(
+        [person1_token, person2_token, line_token, relative_token],
+        dim=1,
+    )
+    orientation[~orientation_mask] = 0.0
+    return orientation.contiguous(), orientation_mask.contiguous()
 
 
 def _make_relation_tokens(
@@ -151,9 +261,8 @@ def _make_relation_tokens(
 def build_interaction_stream(
     raw_x: torch.Tensor,
     person_mask: torch.Tensor,
-    joint_confidence: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return interaction features with shape [T, 52, 8]."""
+) -> torch.Tensor:
+    """Return interaction features with shape [T, 51, 8]."""
     interaction_mask = person_mask[:, 0] & person_mask[:, 1]
     x = normalize_for_interaction(raw_x, person_mask)
 
@@ -180,15 +289,10 @@ def build_interaction_stream(
     ).clamp(min=-1.0, max=1.0)
 
     bone_tokens = _make_relation_tokens(bone_rel, interaction_mask, last_feature=bone_cos)
-    orientation_token = _build_orientation_token(
-        raw_x,
-        joint_confidence,
-        interaction_mask,
-    )
 
     interaction = torch.cat(
-        [root_token, joint_tokens, bone_tokens, orientation_token],
+        [root_token, joint_tokens, bone_tokens],
         dim=1,
     )
     interaction[~interaction_mask] = 0.0
-    return interaction.contiguous(), interaction_mask.contiguous()
+    return interaction.contiguous()

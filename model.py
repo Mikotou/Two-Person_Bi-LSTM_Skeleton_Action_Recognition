@@ -5,7 +5,7 @@ import torch.nn as nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 from bone_feature import NTU_BONE_PAIRS
-from interaction_feature import compute_relative_orientation_confidence
+from interaction_feature import compute_orientation_token_confidence
 
 
 def _masked_attention_pool(
@@ -95,7 +95,6 @@ class SelfAttentionPooling(nn.Module):
         self.in_channels = in_channels
         self.num_tokens = num_tokens
         self.d_model = d_model
-        self.use_absolute_token_embedding = use_absolute_token_embedding
 
         self.input_proj = nn.Linear(in_channels, d_model)
 
@@ -238,13 +237,111 @@ class SelfAttentionPooling(nn.Module):
         return pooled, pool_alpha
 
 
+class OrientationSelfAttentionPooling(nn.Module):
+    def __init__(
+        self,
+        in_channels: int,
+        num_tokens: int,
+        d_model: int = 64,
+        num_heads: int = 4,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        if d_model % num_heads != 0:
+            raise ValueError(
+                f"d_model must be divisible by num_heads, got d_model={d_model}, "
+                f"num_heads={num_heads}"
+            )
+
+        self.in_channels = int(in_channels)
+        self.num_tokens = int(num_tokens)
+        self.d_model = int(d_model)
+        self.token_projections = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Linear(self.in_channels, self.d_model),
+                    nn.LayerNorm(self.d_model),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(self.d_model, self.d_model),
+                )
+                for _ in range(self.num_tokens)
+            ]
+        )
+        self.self_attn = nn.MultiheadAttention(
+            embed_dim=self.d_model,
+            num_heads=num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.norm = nn.LayerNorm(self.d_model)
+        self.dropout = nn.Dropout(dropout)
+        self.pool_score = nn.Sequential(
+            nn.Linear(self.d_model, max(self.d_model // 2, 1)),
+            nn.Tanh(),
+            nn.Dropout(dropout),
+            nn.Linear(max(self.d_model // 2, 1), 1),
+        )
+
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        token_mask: torch.Tensor,
+        token_confidence: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B, T, N, C = tokens.shape
+        if N != self.num_tokens:
+            raise ValueError(f"Expected {self.num_tokens} tokens, got {N}")
+        if C != self.in_channels:
+            raise ValueError(f"Expected {self.in_channels} channels, got {C}")
+
+        token_mask = token_mask.bool()
+        token_confidence = token_confidence.to(tokens.dtype).clamp(0.0, 1.0)
+        flat_confidence = token_confidence.reshape(B * T, N)
+        flat_mask = token_mask.reshape(B * T, N) & (flat_confidence > 0.0)
+        flat_has_valid = flat_mask.any(dim=1)
+
+        x = torch.stack(
+            [
+                projection(tokens[:, :, token_idx])
+                for token_idx, projection in enumerate(self.token_projections)
+            ],
+            dim=2,
+        ).reshape(B * T, N, self.d_model)
+        x = x * flat_confidence.unsqueeze(-1)
+
+        key_padding_mask = ~flat_mask
+        key_padding_mask = key_padding_mask.clone()
+        key_padding_mask[~flat_has_valid] = False
+
+        attn_out, _ = self.self_attn(
+            x,
+            x,
+            x,
+            key_padding_mask=key_padding_mask,
+            need_weights=False,
+        )
+        x = self.norm(x + self.dropout(attn_out))
+
+        pool_scores = self.pool_score(x).squeeze(-1)
+        pool_scores = pool_scores + torch.log(flat_confidence.clamp_min(1e-6))
+        pooled, pool_alpha = _masked_attention_pool(
+            x,
+            pool_scores,
+            flat_mask,
+        )
+        return (
+            pooled.reshape(B, T, self.d_model),
+            pool_alpha.reshape(B, T, N),
+        )
+
+
 class StreamSelfAttentionFusion(nn.Module):
     """
-    Self-attention among three stream tokens in each frame:
-        joint token, bone token, interaction token.
+    Self-attention among four stream tokens in each frame.
 
     It returns a fused frame feature, but the final temporal input also keeps
-    the original joint/bone/interaction frame features via concat fusion.
+    the original stream features via concat fusion.
     """
 
     def __init__(self, d_model: int = 64, num_heads: int = 1, dropout: float = 0.1) -> None:
@@ -255,7 +352,7 @@ class StreamSelfAttentionFusion(nn.Module):
                 f"num_heads={num_heads}"
             )
 
-        self.stream_embedding = nn.Parameter(torch.zeros(1, 3, d_model))
+        self.stream_embedding = nn.Parameter(torch.zeros(1, 4, d_model))
         nn.init.trunc_normal_(self.stream_embedding, std=0.02)
 
         self.self_attn = nn.MultiheadAttention(
@@ -279,21 +376,31 @@ class StreamSelfAttentionFusion(nn.Module):
         joint_frame: torch.Tensor,
         bone_frame: torch.Tensor,
         interaction_frame: torch.Tensor,
+        orientation_frame: torch.Tensor,
         frame_mask: torch.Tensor,
         interaction_mask: torch.Tensor,
+        orientation_frame_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         B, T, D = joint_frame.shape
 
-        streams = torch.stack([joint_frame, bone_frame, interaction_frame], dim=2)
-        streams = streams + self.stream_embedding.view(1, 1, 3, D)
-
-        flat_streams = streams.reshape(B * T, 3, D)
-
-        stream_mask = torch.stack(
-            [frame_mask, frame_mask, frame_mask & interaction_mask.bool()],
+        streams = torch.stack(
+            [joint_frame, bone_frame, interaction_frame, orientation_frame],
             dim=2,
         )
-        flat_mask = stream_mask.reshape(B * T, 3)
+        streams = streams + self.stream_embedding.view(1, 1, 4, D)
+
+        flat_streams = streams.reshape(B * T, 4, D)
+
+        stream_mask = torch.stack(
+            [
+                frame_mask,
+                frame_mask,
+                frame_mask & interaction_mask.bool(),
+                frame_mask & orientation_frame_mask.bool(),
+            ],
+            dim=2,
+        )
+        flat_mask = stream_mask.reshape(B * T, 4)
         flat_has_valid = flat_mask.any(dim=1)
 
         key_padding_mask = ~flat_mask
@@ -316,7 +423,7 @@ class StreamSelfAttentionFusion(nn.Module):
         )
 
         fused = fused.reshape(B, T, D)
-        alpha = alpha.reshape(B, T, 3)
+        alpha = alpha.reshape(B, T, 4)
 
         return fused, alpha
 
@@ -336,7 +443,6 @@ class BiLSTMTemporalEncoder(nn.Module):
     ) -> None:
         super().__init__()
 
-        self.bidirectional = bidirectional
         self.num_directions = 2 if bidirectional else 1
         self.output_size = hidden_size * self.num_directions
 
@@ -362,7 +468,7 @@ class BiLSTMTemporalEncoder(nn.Module):
 
         packed = pack_padded_sequence(
             x,
-            lengths.cpu(),
+            lengths,
             batch_first=True,
             enforce_sorted=False,
         )
@@ -373,16 +479,17 @@ class BiLSTMTemporalEncoder(nn.Module):
         return context, alpha
 
 
-class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
+class FourStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
     """
-    v3.1 model.
+    v3.5 model.
 
     Pipeline:
         Joint tokens       -> self-attention + token/person embedding -> token pooling
         Bone tokens        -> self-attention + token/person embedding -> token pooling
         Interaction tokens -> self-attention + relation-id/type embedding -> token pooling
+        Orientation tokens -> token-specific projection + self-attention -> token pooling
         Stream frame features -> stream-level self-attention
-        concat[joint, bone, interaction, fused] -> linear projection
+        concat[joint, bone, interaction, orientation, fused] -> linear projection
         Projected sequence -> one Bi-LSTM -> temporal attention -> classifier
     """
 
@@ -399,15 +506,18 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
         joint_in_channels: int = 6,
         bone_in_channels: int = 8,
         interaction_in_channels: int = 8,
+        orientation_in_channels: int = 4,
     ) -> None:
         super().__init__()
 
         self.joint_num_tokens = 2 * 25
         self.bone_num_tokens = 2 * 25
-        self.interaction_num_tokens = 1 + 25 + 25 + 1
+        self.interaction_num_tokens = 1 + 25 + 25
+        self.orientation_num_tokens = 4
         self.joint_in_channels = int(joint_in_channels)
         self.bone_in_channels = int(bone_in_channels)
         self.interaction_in_channels = int(interaction_in_channels)
+        self.orientation_in_channels = int(orientation_in_channels)
         self.d_model = d_model
 
         bone_parent_ids = [0] * 25
@@ -426,9 +536,8 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
         #   token 0: root-to-root relation
         #   tokens 1..25: corresponding joint relations
         #   tokens 26..50: corresponding bone relations
-        #   token 51: relative body orientation
-        interaction_local_ids = [0] + list(range(25)) + list(range(25)) + [0]
-        interaction_type_ids = [0] + [1] * 25 + [2] * 25 + [3]
+        interaction_local_ids = [0] + list(range(25)) + list(range(25))
+        interaction_type_ids = [0] + [1] * 25 + [2] * 25
 
         self.joint_encoder = SelfAttentionPooling(
             in_channels=self.joint_in_channels,
@@ -463,7 +572,15 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
             local_ids=interaction_local_ids,
             local_num_embeddings=25,
             type_ids=interaction_type_ids,
-            type_num_embeddings=4,
+            type_num_embeddings=3,
+        )
+
+        self.orientation_encoder = OrientationSelfAttentionPooling(
+            in_channels=self.orientation_in_channels,
+            num_tokens=self.orientation_num_tokens,
+            d_model=d_model,
+            num_heads=self_attn_nhead,
+            dropout=dropout,
         )
 
         self.stream_fusion = StreamSelfAttentionFusion(
@@ -475,8 +592,8 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
         # Concat fusion keeps each stream-specific feature and the stream-attended
         # fused feature, then projects them back to d_model for the shared Bi-LSTM.
         self.concat_fusion_projection = nn.Sequential(
-            nn.LayerNorm(4 * d_model),
-            nn.Linear(4 * d_model, d_model),
+            nn.LayerNorm(5 * d_model),
+            nn.Linear(5 * d_model, d_model),
             nn.ReLU(inplace=True),
             nn.Dropout(dropout),
         )
@@ -505,13 +622,18 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
         self.last_attention: dict[str, torch.Tensor] = {}
 
     @staticmethod
-    def _sequence_mask(lengths: torch.Tensor, max_len: int) -> torch.Tensor:
-        return torch.arange(max_len, device=lengths.device).unsqueeze(0) < lengths.unsqueeze(1) # [B, max_len]
+    def _sequence_mask(
+        lengths: torch.Tensor,
+        max_len: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        device_lengths = lengths.to(device, non_blocking=True)
+        return torch.arange(max_len, device=device).unsqueeze(0) < device_lengths.unsqueeze(1)
 
     def _build_token_confidence(
         self,
         joint_confidence: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         parent_confidence = joint_confidence.index_select(-1, self.bone_parent_ids)
         bone_confidence = torch.minimum(joint_confidence, parent_confidence)
 
@@ -526,31 +648,28 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
             bone_confidence[:, :, 0],
             bone_confidence[:, :, 1],
         )
-        orientation_relation = compute_relative_orientation_confidence(
-            joint_confidence
-        )
         interaction_tokens = torch.cat(
-            [
-                joint_relation[:, :, 0:1],
-                joint_relation,
-                bone_relation,
-                orientation_relation,
-            ],
+            [joint_relation[:, :, 0:1], joint_relation, bone_relation],
             dim=-1,
         )
-        return joint_tokens, bone_tokens, interaction_tokens
+        orientation_tokens = compute_orientation_token_confidence(
+            joint_confidence
+        )
+        return joint_tokens, bone_tokens, interaction_tokens, orientation_tokens
 
     def forward(self, batch: dict[str, torch.Tensor], lengths: torch.Tensor) -> torch.Tensor:
         joint = batch["joint"]
         bone = batch["bone"]
         interaction = batch["interaction"]
+        orientation = batch["orientation"]
         person_mask = batch["person_mask"].bool()
         interaction_mask = batch["interaction_mask"].bool()
+        orientation_mask = batch["orientation_mask"].bool()
         joint_confidence = batch["joint_confidence"].float().clamp(0.0, 1.0)
         joint_confidence = joint_confidence * person_mask.unsqueeze(-1).float()
 
         B, T = joint.shape[:2]
-        frame_mask = self._sequence_mask(lengths, T)
+        frame_mask = self._sequence_mask(lengths, T, joint.device)
 
         joint_tokens = joint.reshape(B, T, self.joint_num_tokens, self.joint_in_channels)
         bone_tokens = bone.reshape(B, T, self.bone_num_tokens, self.bone_in_channels)
@@ -559,6 +678,7 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
             joint_token_confidence,
             bone_token_confidence,
             interaction_token_confidence,
+            orientation_token_confidence,
         ) = self._build_token_confidence(joint_confidence)
 
         joint_token_mask = (
@@ -572,6 +692,11 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
         interaction_token_mask = (
             (interaction_token_confidence > 0.0)
             & interaction_mask.unsqueeze(-1)
+            & frame_mask.unsqueeze(-1)
+        )
+        orientation_token_mask = (
+            (orientation_token_confidence > 0.0)
+            & orientation_mask
             & frame_mask.unsqueeze(-1)
         )
 
@@ -590,17 +715,31 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
             interaction_token_mask,
             interaction_token_confidence,
         )
+        orientation_frame, orientation_token_alpha = self.orientation_encoder(
+            orientation,
+            orientation_token_mask,
+            orientation_token_confidence,
+        )
+        orientation_frame_mask = orientation_token_mask.any(dim=-1)
 
         fused_frame, stream_alpha = self.stream_fusion(
             joint_frame=joint_frame,
             bone_frame=bone_frame,
             interaction_frame=interaction_frame,
+            orientation_frame=orientation_frame,
             frame_mask=frame_mask,
             interaction_mask=interaction_mask,
+            orientation_frame_mask=orientation_frame_mask,
         )
 
         temporal_input = torch.cat(
-            [joint_frame, bone_frame, interaction_frame, fused_frame],
+            [
+                joint_frame,
+                bone_frame,
+                interaction_frame,
+                orientation_frame,
+                fused_frame,
+            ],
             dim=-1,
         )
         temporal_input = self.concat_fusion_projection(temporal_input)
@@ -621,6 +760,7 @@ class ThreeStreamsSelfAttention_BiLSTM_Classifier(nn.Module):
             "joint_token_alpha": joint_token_alpha.detach(),
             "bone_token_alpha": bone_token_alpha.detach(),
             "interaction_token_alpha": interaction_token_alpha.detach(),
+            "orientation_token_alpha": orientation_token_alpha.detach(),
             "stream_alpha": stream_alpha.detach(),
             "temporal_alpha": temporal_alpha.detach(),
         }

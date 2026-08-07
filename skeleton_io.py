@@ -22,6 +22,10 @@ NTU120_XSUB_TRAIN_SUBJECTS = {
     89, 91, 92, 93, 94, 95, 97, 98, 100, 103,
 }
 
+NTU120_TWO_PERSON_ACTION_IDS = (
+    frozenset(range(50, 61)) | frozenset(range(106, 121))
+)
+
 
 def parse_sample_name(file_path: Path) -> dict[str, int]:
     """Read setup, camera, subject, repeat, and action from the file name."""
@@ -67,14 +71,14 @@ def read_two_person_xyz(file_path: Path) -> tuple[torch.Tensor, dict]:
     file_path = Path(file_path)
     max_bodies_in_file = 0
 
-    with open(file_path, "r", encoding="utf-8") as f:
-        num_frames = int(f.readline().strip())
+    with open(file_path, "rb", buffering=1024 * 1024) as f:
+        num_frames = int(f.readline())
         frame_bodies = []
         body_frame_counts = {}
         body_first_seen = {}
 
         for t in range(num_frames):
-            num_bodies = int(f.readline().strip())
+            num_bodies = int(f.readline())
             max_bodies_in_file = max(max_bodies_in_file, num_bodies)
             bodies = []
             frame_body_ids = set()
@@ -82,7 +86,7 @@ def read_two_person_xyz(file_path: Path) -> tuple[torch.Tensor, dict]:
             for _ in range(num_bodies):
                 body_info = f.readline().split()
                 body_id = int(body_info[0])
-                num_joints = int(f.readline().strip())
+                num_joints = int(f.readline())
                 body_xyz = np.zeros((EXPECTED_JOINTS, 3), dtype=np.float32)
                 body_confidence = np.zeros((EXPECTED_JOINTS,), dtype=np.float32)
 
