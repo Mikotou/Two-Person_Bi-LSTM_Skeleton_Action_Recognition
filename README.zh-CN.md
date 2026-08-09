@@ -2,7 +2,7 @@
 
 [English version](./README.md)
 
-本项目基于 **NTU RGB+D 120** 数据集实现仅使用骨骼数据的动作识别流程。V4.1 保留 V3.6 四流 Bi-LSTM 主干，并加入专门面向细粒度动作的局部语义时序分支。
+本项目基于 **NTU RGB+D 120** 数据集实现仅使用骨骼数据的动作识别流程。V4.2 保留 V3.6 四流 Bi-LSTM 主干，并使用面向细粒度动作的并行滑窗局部 Bi-LSTM。
 
 输入仅限 NTU 骨骼数据：
 
@@ -14,17 +14,19 @@
 
 ---
 
-## 1. V4.1 概览
+## 1. V4.2 概览
 
 当前模型：
 
 ```text
 DualPathLocalSemanticBiLSTMClassifier
-MODEL_VERSION = "v4.1"
+MODEL_VERSION = "v4.2"
 DATA_VERSION = "v3.6"
 ```
 
-V4.1 直接复用 V3.6 shard。在 GPU 上从已有 joint 实时构造每个人的 33 个手部、躯干、髋部、脚踝、脚部和角度关系，不重复保存关系张量。关系 token 通过 Cross-Attention 查询同一人物的关节，再经过并行 3/5/9 帧时间卷积和独立池化，最后与全局 Bi-LSTM 特征进行门控后期融合。
+V4.2 直接复用 V3.6 shard。在 GPU 上从已有 joint 实时构造每个人的 33 个手部、躯干、髋部、脚踝、脚部和角度关系，不重复保存关系张量。关系 token 通过 Cross-Attention 查询同一人物的关节并在每个人内部池化，再由共享 Bi-LSTM 编码重叠窗口中的均匀采样帧，最后与全局 Bi-LSTM 特征进行门控后期融合。
+
+64 帧窗口、32 帧步长和 32 个采样帧借鉴 Sensors 2023 论文 *Human Interaction Classification in Sliding Video Windows Using Skeleton Data Tracking and Feature Extraction* 的滑窗 LSTM 流程。V4.2 将其改为共享双向 LSTM，同时保留完整序列的全局分支。
 
 ### 1.1 与 V3.1 对比
 
@@ -38,14 +40,14 @@ V4.1 直接复用 V3.6 shard。在 GPU 上从已有 joint 实时构造每个人�
 | 评估指标 | 总体 Top-1 | 总体、单人、双人、归一化混淆矩阵 |
 | 数据流程 | 大型 shard 和可选预加载 | Linux 多进程、长度分桶、worker 线程和预取调优 |
 
-### 1.2 V3.6 基线结果
+### 1.2 V4.2 之前的结果
 
-| 协议 | V3.1 总体 | V3.6 总体 | 变化 | V3.6 单人 | V3.6 双人 |
+| 协议 | V3.1 总体 | V3.6 总体 | V4.1 总体 | V4.1 单人 | V4.1 双人 |
 |---|---:|---:|---:|---:|---:|
-| XSet | 66.60% | 66.02% | -0.58 个百分点 | 63.21% | 76.20% |
-| XSub | 66.10% | 68.68% | +2.58 个百分点 | 65.16% | 80.50% |
+| XSet | 66.60% | 66.02% | 69.95% | 67.05% | 80.47% |
+| XSub | 66.10% | 68.68% | 70.53% | 67.13% | 82.00% |
 
-V4.1 在完成训练前不报告结果。V3.6 使用了更严格的整组验证集划分，因此相对 V3.1 的变化同时包含模型升级和模型选择方式变化，不能视为单独的结构消融结果。
+V4.2 在完成训练前不报告结果。V3.6 及后续版本使用了更严格的整组验证集划分，因此相对 V3.1 的变化也包含模型选择方式变化。
 
 ### 1.3 混淆矩阵分析
 
@@ -53,20 +55,20 @@ V4.1 在完成训练前不报告结果。V3.6 使用了更严格的整组验证�
 
 - 两种协议下的双人准确率都明显高于单人，这与显式交互关系和朝向设计的作用一致，但不能替代独立消融实验。
 - 大幅度或姿态区分明显的动作较稳定，例如 `A009` 站起、`A055` 拥抱、`A097` 手臂画圈和 `A098` 手臂摆动。
-- XSet 有 31 类、XSub 有 44 类的单类准确率达到 80% 以上。
+- V4.1 的单人和双人准确率均高于 V3.6。
 
 不足：
 
 - 单人动作仍是总体准确率的主要瓶颈。朝向流仅在双人帧有效，因此不能直接补充单人的手部细节。
 - 阅读、写字、手机/平板、OK/胜利手势、订书、折纸和魔方仍然较弱，原因是 25 关节骨骼缺少物体外观和精细手指信息。
-- 主要混淆包括写字 -> 打字（`A012 -> A030`）、穿鞋 -> 脱鞋（`A016 -> A017`）以及 OK <-> 胜利手势（`A071 <-> A072`）。
+- 剩余混淆主要包括写字/打字/手机、OK/胜利手势、纸张操作，以及放入/取出等时间顺序相反的动作。
 
 详细输出：
 
-- [XSet 归一化混淆矩阵](./outputs_v3.6/Xset/normalized_confusion_matrix.png)
-- [XSub 归一化混淆矩阵](./outputs_v3.6/Xsub/normalized_confusion_matrix.png)
-- [XSet 分组指标](./outputs_v3.6/Xset/official_test_group_metrics.csv)
-- [XSub 分组指标](./outputs_v3.6/Xsub/official_test_group_metrics.csv)
+- [XSet 归一化混淆矩阵](./outputs_v4.1/Xset/normalized_confusion_matrix.png)
+- [XSub 归一化混淆矩阵](./outputs_v4.1/Xsub/normalized_confusion_matrix.png)
+- [XSet 分组指标](./outputs_v4.1/Xset/official_test_group_metrics.csv)
+- [XSub 分组指标](./outputs_v4.1/Xsub/official_test_group_metrics.csv)
 
 ---
 
@@ -82,8 +84,9 @@ V4.1 在完成训练前不报告结果。V3.6 使用了更严格的整组验证�
 -> 置信度感知的 token self-attention 和池化
 -> 四流 self-attention 融合
 -> packed Bi-LSTM -> 全局 temporal attention
--> 33 个局部语义关系 -> Cross-Attention -> 3/5/9 帧时间编码
--> 局部 temporal attention -> 门控后期融合
+-> 33 个局部语义关系 -> Cross-Attention -> 每个人内部的关系池化
+-> 64 帧滑窗 -> 32 个采样帧 -> 共享局部 Bi-LSTM
+-> 窗口内和窗口间 attention -> 门控后期融合
 -> 120 类动作预测
 ```
 
@@ -182,13 +185,15 @@ concat[joint, bone, interaction, orientation, fused]
 归一化关节位置和速度
 -> 每个人 33 个局部语义关系
 -> 关系查询关节 Cross-Attention
--> 核大小为 3、5、9 的深度可分离 Conv1d
--> 置信度感知的关系和时间池化 -> [B, 64]
+-> 每个人内部的置信度感知关系池化 -> [B, T, 2, 64]
+-> 64 帧窗口、32 帧步长，每窗最多均匀采样 32 个有效帧
+-> 每个方向 32 个隐藏单元的共享 Bi-LSTM
+-> 窗口内 attention、人物聚合和窗口间 attention -> [B, 64]
 ```
 
 局部特征经过可学习的 64 维门控。分类器接收 `[global, gated_local, has_interaction]`，形状为 `[B, 321]`。
 
-在默认的 120 类配置下，V4.1 共有 532,098 个可训练参数。
+在默认的 120 类配置下，V4.2 共有 535,299 个可训练参数。
 
 最近一次 forward 的池化权重保存在 `model.last_attention`。
 
@@ -208,7 +213,7 @@ ntu_preprocessed/<protocol>_v3.6/
 
 shard 保存拼接后的特征、mask、offsets 和标签；样本 setup/subject ID 保存于 `split_meta.pt`。完成特征构建后，不重复保存原始骨骼和 body metadata。
 
-已有兼容的 V3.6 shard 时，V4.1 不需要重新运行预处理。
+已有兼容的 V3.6 shard 时，V4.2 不需要重新运行预处理。
 
 验证集只从官方训练分区中选取：
 
@@ -239,7 +244,11 @@ d_model = 64
 local_d_model = 64
 local_attn_nhead = 4
 local_ffn_dim = 128
-local_temporal_kernels = (3, 5, 9)
+local_lstm_hidden_size = 32
+local_lstm_num_layers = 1
+local_window_size = 64
+local_window_stride = 32
+local_window_samples = 32
 dropout = 0.3
 lr = 1e-3
 weight_decay = 1e-4
@@ -299,7 +308,7 @@ plots.py               曲线、混淆矩阵和指标 CSV
 每个协议目录包含：
 
 ```text
-outputs_v4.1/Xset/ 或 outputs_v4.1/Xsub/
+outputs_v4.2/Xset/ 或 outputs_v4.2/Xsub/
   dual_path_local_semantic_<protocol>.pth
   training_history.png
   action_group_accuracy_history.png

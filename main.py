@@ -108,7 +108,10 @@ def main() -> None:
     print(
         f"Local semantic branch: relations={LOCAL_RELATION_COUNT} | "
         f"d_model={CONFIG['local_d_model']} | "
-        f"kernels={tuple(CONFIG['local_temporal_kernels'])}"
+        f"BiLSTM hidden={CONFIG['local_lstm_hidden_size']} | "
+        f"window={CONFIG['local_window_size']}/"
+        f"{CONFIG['local_window_stride']}/"
+        f"{CONFIG['local_window_samples']}"
     )
     if CONFIG.get("use_length_bucket_sampler", True):
         print("Batch sampler: length-bucket")
@@ -185,7 +188,11 @@ def main() -> None:
         local_d_model=CONFIG["local_d_model"],
         local_attn_nhead=CONFIG["local_attn_nhead"],
         local_ffn_dim=CONFIG["local_ffn_dim"],
-        local_temporal_kernels=CONFIG["local_temporal_kernels"],
+        local_lstm_hidden_size=CONFIG["local_lstm_hidden_size"],
+        local_lstm_num_layers=CONFIG["local_lstm_num_layers"],
+        local_window_size=CONFIG["local_window_size"],
+        local_window_stride=CONFIG["local_window_stride"],
+        local_window_samples=CONFIG["local_window_samples"],
     ).to(device)
 
     print(model)

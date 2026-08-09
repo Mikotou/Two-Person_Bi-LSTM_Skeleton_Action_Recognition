@@ -2,7 +2,7 @@
 
 [中文版本](./README.zh-CN.md)
 
-This project implements a skeleton-only action recognition pipeline for the **NTU RGB+D 120** dataset. V4.1 keeps the V3.6 four-stream Bi-LSTM backbone and adds a parallel local-semantic temporal branch for fine-grained actions.
+This project implements a skeleton-only action recognition pipeline for the **NTU RGB+D 120** dataset. V4.2 keeps the V3.6 four-stream Bi-LSTM backbone and uses a parallel sliding-window local Bi-LSTM for fine-grained actions.
 
 The input is limited to NTU skeleton data:
 
@@ -14,17 +14,19 @@ The input is limited to NTU skeleton data:
 
 ---
 
-## 1. V4.1 Summary
+## 1. V4.2 Summary
 
 Current model:
 
 ```text
 DualPathLocalSemanticBiLSTMClassifier
-MODEL_VERSION = "v4.1"
+MODEL_VERSION = "v4.2"
 DATA_VERSION = "v3.6"
 ```
 
-V4.1 reuses V3.6 shards. It builds 33 intra-person hand, body, hip, ankle, foot, and angle relations on the GPU without storing redundant relation tensors. Relation tokens query same-person joints through cross-attention, pass through parallel 3/5/9-frame temporal convolutions, and are pooled independently before gated late fusion with the global Bi-LSTM feature.
+V4.2 reuses V3.6 shards. It builds 33 intra-person hand, body, hip, ankle, foot, and angle relations on the GPU without storing redundant relation tensors. Relation tokens query same-person joints through cross-attention and are pooled within each person. A shared Bi-LSTM encodes uniformly sampled frames from overlapping windows before gated late fusion with the global Bi-LSTM feature.
+
+The 64-frame window, 32-frame stride, and 32 sampled frames adapt the sliding-window LSTM procedure in *Human Interaction Classification in Sliding Video Windows Using Skeleton Data Tracking and Feature Extraction* (Sensors, 2023). V4.2 uses a shared bidirectional LSTM and keeps the complete-sequence global branch.
 
 ### 1.1 Compared with V3.1
 
@@ -38,14 +40,14 @@ V4.1 reuses V3.6 shards. It builds 33 intra-person hand, body, hip, ankle, foot,
 | Evaluation | Overall Top-1 | Overall, single-person, two-person, normalized confusion matrix |
 | Data pipeline | Large shards with optional preload | Linux multiprocessing, length buckets, worker thread/prefetch tuning |
 
-### 1.2 V3.6 Baseline Results
+### 1.2 Results before V4.2
 
-| Protocol | V3.1 overall | V3.6 overall | Change | V3.6 single-person | V3.6 two-person |
+| Protocol | V3.1 overall | V3.6 overall | V4.1 overall | V4.1 single-person | V4.1 two-person |
 |---|---:|---:|---:|---:|---:|
-| XSet | 66.60% | 66.02% | -0.58 pp | 63.21% | 76.20% |
-| XSub | 66.10% | 68.68% | +2.58 pp | 65.16% | 80.50% |
+| XSet | 66.60% | 66.02% | 69.95% | 67.05% | 80.47% |
+| XSub | 66.10% | 68.68% | 70.53% | 67.13% | 82.00% |
 
-V4.1 results are not reported before training. V3.6 uses a stricter group-based validation split, so the change from V3.1 reflects both model upgrades and a different model-selection procedure; it is not an isolated architecture ablation.
+V4.2 results are not reported before training. V3.6 and later versions use a stricter group-based validation split, so changes from V3.1 also include a different model-selection procedure.
 
 ### 1.3 Confusion Matrix Summary
 
@@ -53,20 +55,20 @@ Strengths:
 
 - Two-person accuracy is clearly higher under both protocols. This is consistent with the explicit interaction and orientation design, although it is not an isolated ablation proof.
 - Large or distinctive body motions remain reliable. Examples include `A009` standing up, `A055` hugging, `A097` arm circles, and `A098` arm swings.
-- 31 XSet classes and 44 XSub classes reach at least 80% class accuracy.
+- V4.1 improves both the single-person and two-person groups over V3.6.
 
 Limitations:
 
 - Single-person actions are the main accuracy bottleneck. The orientation stream is valid only for two-person frames and therefore does not directly improve single-person hand details.
 - Reading, writing, phone/tablet use, OK/victory gestures, stapling, paper folding, and magic-cube actions remain weak because the 25-joint skeleton has limited finger and object information.
-- Major confusions include writing -> typing (`A012 -> A030`), wearing -> taking off a shoe (`A016 -> A017`), and OK <-> victory gestures (`A071 <-> A072`).
+- Remaining confusions include writing/typing/phone use, OK/victory gestures, paper operations, and opposite temporal actions such as putting in/taking out.
 
 Detailed outputs:
 
-- [XSet normalized confusion matrix](./outputs_v3.6/Xset/normalized_confusion_matrix.png)
-- [XSub normalized confusion matrix](./outputs_v3.6/Xsub/normalized_confusion_matrix.png)
-- [XSet group metrics](./outputs_v3.6/Xset/official_test_group_metrics.csv)
-- [XSub group metrics](./outputs_v3.6/Xsub/official_test_group_metrics.csv)
+- [XSet normalized confusion matrix](./outputs_v4.1/Xset/normalized_confusion_matrix.png)
+- [XSub normalized confusion matrix](./outputs_v4.1/Xsub/normalized_confusion_matrix.png)
+- [XSet group metrics](./outputs_v4.1/Xset/official_test_group_metrics.csv)
+- [XSub group metrics](./outputs_v4.1/Xsub/official_test_group_metrics.csv)
 
 ---
 
@@ -82,8 +84,9 @@ Raw NTU .skeleton files
 -> confidence-aware token self-attention and pooling
 -> four-stream self-attention fusion
 -> packed Bi-LSTM -> global temporal attention
--> 33 local semantic relations -> cross-attention -> 3/5/9-frame temporal encoder
--> local temporal attention -> gated late fusion
+-> 33 local semantic relations -> cross-attention -> per-person relation pooling
+-> 64-frame sliding windows -> 32 sampled frames -> shared local Bi-LSTM
+-> within-window and across-window attention -> gated late fusion
 -> 120-class prediction
 ```
 
@@ -182,13 +185,15 @@ The local path runs in parallel:
 normalized joint position/velocity
 -> 33 semantic relations per person
 -> relation-to-joint cross-attention
--> depthwise-separable Conv1d with kernels 3, 5, and 9
--> confidence-aware relation and temporal pooling -> [B, 64]
+-> confidence-aware relation pooling per person -> [B, T, 2, 64]
+-> 64-frame windows with stride 32 and up to 32 uniformly sampled valid frames
+-> shared Bi-LSTM with 32 hidden units per direction
+-> within-window attention, person aggregation, and window attention -> [B, 64]
 ```
 
 The local feature is controlled by a learned 64-dimensional gate. The classifier receives `[global, gated_local, has_interaction]` with shape `[B, 321]`.
 
-With the default 120-class configuration, V4.1 has 532,098 trainable parameters.
+With the default 120-class configuration, V4.2 has 535,299 trainable parameters.
 
 The model stores its latest pooling weights in `model.last_attention`.
 
@@ -208,7 +213,7 @@ ntu_preprocessed/<protocol>_v3.6/
 
 Shards store concatenated features, masks, offsets, and labels. Sample setup and subject IDs are stored in `split_meta.pt`. Raw skeletons and body metadata are not duplicated after feature construction.
 
-V4.1 does not require preprocessing again when compatible V3.6 shards already exist.
+V4.2 does not require preprocessing again when compatible V3.6 shards already exist.
 
 Validation is selected only from the official training partition:
 
@@ -239,7 +244,11 @@ d_model = 64
 local_d_model = 64
 local_attn_nhead = 4
 local_ffn_dim = 128
-local_temporal_kernels = (3, 5, 9)
+local_lstm_hidden_size = 32
+local_lstm_num_layers = 1
+local_window_size = 64
+local_window_stride = 32
+local_window_samples = 32
 dropout = 0.3
 lr = 1e-3
 weight_decay = 1e-4
@@ -299,7 +308,7 @@ plots.py               curves, confusion matrix, metric CSV files
 Each protocol output folder contains:
 
 ```text
-outputs_v4.1/Xset/ or outputs_v4.1/Xsub/
+outputs_v4.2/Xset/ or outputs_v4.2/Xsub/
   dual_path_local_semantic_<protocol>.pth
   training_history.png
   action_group_accuracy_history.png

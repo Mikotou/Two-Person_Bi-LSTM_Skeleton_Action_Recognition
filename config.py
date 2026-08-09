@@ -5,7 +5,7 @@ SEED = 42
 DEVICE = "cpu"
 
 PROTOCOL = "ntu120_xset"  # "ntu120_xsub" or "ntu120_xset"
-MODEL_VERSION = "v4.1"
+MODEL_VERSION = "v4.2"
 DATA_VERSION = "v3.6"
 
 CONFIG = {
@@ -50,7 +50,11 @@ CONFIG = {
     "local_d_model": 64,
     "local_attn_nhead": 4,
     "local_ffn_dim": 128,
-    "local_temporal_kernels": (3, 5, 9),
+    "local_lstm_hidden_size": 32,
+    "local_lstm_num_layers": 1,
+    "local_window_size": 64,
+    "local_window_stride": 32,
+    "local_window_samples": 32,
 
     # Training settings.
     "lr": 1e-3,

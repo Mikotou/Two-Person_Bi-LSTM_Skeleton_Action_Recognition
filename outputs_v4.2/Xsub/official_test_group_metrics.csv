@@ -1,0 +1,4 @@
+group,action_classes,samples,top1_accuracy
+overall,120,50919,0.704118
+single_person,94,39259,0.668968
+two_person,26,11660,0.822470
