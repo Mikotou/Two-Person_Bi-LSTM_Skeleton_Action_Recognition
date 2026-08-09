@@ -62,9 +62,7 @@ class NTUPTDataset(Dataset):
         indices: Iterable[int],
     ) -> None:
         self.indices = list(indices)
-        self.storage_format = dataset_obj.get("storage_format")
-
-        if self.storage_format != "sharded_blocks":
+        if dataset_obj.get("storage_format") != "sharded_blocks":
             raise ValueError("This Dataset only supports sharded_blocks.")
 
         self.index_map = dataset_obj["index_map"]
@@ -265,7 +263,6 @@ def compute_stream_standardization_stats(
         shard_idx, local_idx = dataset_obj["index_map"][int(sample_index)]
         by_shard[int(shard_idx)].append(int(local_idx))
 
-    # accumulators for 4 streams
     joint_acc = _empty_stats(joint_c)
     bone_acc = _empty_stats(bone_c)
     inter_acc = _empty_stats(inter_c)
@@ -305,7 +302,6 @@ def compute_stream_standardization_stats(
                 orientation_acc,
             )
 
-        # delete temp files
         if preloaded_blocks is None:
             del shard_obj, block
 
@@ -328,17 +324,29 @@ def compute_stream_standardization_stats(
 def collate_fn(
     batch: Sequence[tuple[dict[str, torch.Tensor], int, int]],
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
-    """Pad variable-length sequences in a batch after batchs loaded."""
+    """Pad variable-length samples after loading a batch."""
     samples, lengths, labels = zip(*batch)
     padded = {
         "joint": pad_sequence([s["joint"] for s in samples], batch_first=True, padding_value=0.0),
         "bone": pad_sequence([s["bone"] for s in samples], batch_first=True, padding_value=0.0),
         "interaction": pad_sequence([s["interaction"] for s in samples], batch_first=True, padding_value=0.0),
         "orientation": pad_sequence([s["orientation"] for s in samples], batch_first=True, padding_value=0.0),
-        "joint_confidence": pad_sequence([s["joint_confidence"] for s in samples], batch_first=True, padding_value=0.0),
+        "joint_confidence": pad_sequence(
+            [s["joint_confidence"] for s in samples],
+            batch_first=True,
+            padding_value=0.0,
+        ),
         "person_mask": pad_sequence([s["person_mask"] for s in samples], batch_first=True, padding_value=False),
-        "interaction_mask": pad_sequence([s["interaction_mask"] for s in samples], batch_first=True, padding_value=False),
-        "orientation_mask": pad_sequence([s["orientation_mask"] for s in samples], batch_first=True, padding_value=False),
+        "interaction_mask": pad_sequence(
+            [s["interaction_mask"] for s in samples],
+            batch_first=True,
+            padding_value=False,
+        ),
+        "orientation_mask": pad_sequence(
+            [s["orientation_mask"] for s in samples],
+            batch_first=True,
+            padding_value=False,
+        ),
     }
     return padded, torch.tensor(lengths, dtype=torch.long), torch.tensor(labels, dtype=torch.long)
 
@@ -478,12 +486,9 @@ def build_dataloader(
     device: str,
     shuffle: bool,
     worker_init: Callable[[int], None] | None = None,
-    num_workers: int | None = None,
 ) -> DataLoader:
     """Build DataLoader."""
-    if num_workers is None:
-        num_workers = int(config.get("num_workers", 0))
-    num_workers = int(num_workers)
+    num_workers = int(config.get("num_workers", 0))
     use_multiworker = num_workers > 0
 
     kwargs = {

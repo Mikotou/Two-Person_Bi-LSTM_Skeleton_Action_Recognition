@@ -42,12 +42,11 @@ def compute_bone_vectors(joint_x: torch.Tensor) -> torch.Tensor:
     bones = torch.zeros_like(joint_x)
     for joint, parent in NTU_BONE_PAIRS:
         bones[:, :, joint, :] = joint_x[:, :, joint, :] - joint_x[:, :, parent, :]
-    return bones #[T, 2, 25, 3]
+    return bones
 
 
 def compute_adjacent_bone_cos(bones: torch.Tensor) -> torch.Tensor:
     """Cosine between current bone and previous bone."""
-    #[T, 2, 25, 1]
     cos_feature = torch.zeros((*bones.shape[:-1], 1), dtype=bones.dtype, device=bones.device)
 
     for joint, parent in VALID_BONE_PAIRS:
@@ -55,13 +54,13 @@ def compute_adjacent_bone_cos(bones: torch.Tensor) -> torch.Tensor:
         if grandparent is None or parent == grandparent:
             continue
 
-        current = bones[:, :, joint, :] #[T, 2, 3]
-        previous = bones[:, :, parent, :] #[T, 2, 3]
-        num = (current * previous).sum(dim=-1, keepdim=True) #[T, 2, 1]
+        current = bones[:, :, joint, :]
+        previous = bones[:, :, parent, :]
+        num = (current * previous).sum(dim=-1, keepdim=True)
         den = (
             torch.linalg.norm(current, dim=-1, keepdim=True)
             * torch.linalg.norm(previous, dim=-1, keepdim=True)
-        ).clamp_min(1e-6) # |current| * |previous|
+        ).clamp_min(1e-6)
 
         # cosθ = (current · previous) / (|current| |previous|)
         cos_feature[:, :, joint, :] = num / den
@@ -75,11 +74,11 @@ def build_bone_stream(
     compute_velocity_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
 ) -> torch.Tensor:
     """Return bone vector, length, velocity and adjacent cosine."""
-    bones = compute_bone_vectors(joint_x) #[T, 2, 25, 3]
-    length = torch.linalg.norm(bones, dim=-1, keepdim=True) #[T, 2, 25, 1]
-    velocity = compute_velocity_fn(bones, person_mask) #[T, 2, 25, 3]
-    adjacent_cos = compute_adjacent_bone_cos(bones) # [T, 2, 25, 1]
+    bones = compute_bone_vectors(joint_x)
+    length = torch.linalg.norm(bones, dim=-1, keepdim=True)
+    velocity = compute_velocity_fn(bones, person_mask)
+    adjacent_cos = compute_adjacent_bone_cos(bones)
 
     bone = torch.cat([bones, length, velocity, adjacent_cos], dim=-1)
     bone[~person_mask] = 0.0
-    return bone.contiguous() #[T, 2, 25, 8]
+    return bone.contiguous()

@@ -5,11 +5,13 @@ SEED = 42
 DEVICE = "cpu"
 
 PROTOCOL = "ntu120_xset"  # "ntu120_xsub" or "ntu120_xset"
+MODEL_VERSION = "v4.1"
 DATA_VERSION = "v3.6"
 
 CONFIG = {
     # Dataset paths.
     "protocol": PROTOCOL,
+    "model_version": MODEL_VERSION,
     "data_version": DATA_VERSION,
     "raw_root": r"./skeleton_data",
     "preprocess_save_root": r"./ntu_preprocessed",
@@ -45,6 +47,10 @@ CONFIG = {
     "d_model": 64,
     "self_attn_nhead": 4,
     "stream_attn_nhead": 1,
+    "local_d_model": 64,
+    "local_attn_nhead": 4,
+    "local_ffn_dim": 128,
+    "local_temporal_kernels": (3, 5, 9),
 
     # Training settings.
     "lr": 1e-3,
@@ -68,7 +74,7 @@ CONFIG = {
     "best_loss_eps": 1e-6,
 
     # Output settings.
-    "save_dir": "./outputs_v3.6",
+    "save_dir": f"./outputs_{MODEL_VERSION}",
     "use_tqdm": True,
 }
 

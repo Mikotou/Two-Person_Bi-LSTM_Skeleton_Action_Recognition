@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from typing import TypedDict
 
 import torch
 import torch.nn as nn
@@ -11,6 +12,18 @@ TQDM_STYLE = {
     "colour": "green",
     "bar_format": "{desc} {n_fmt}/{total_fmt} {bar:28} {elapsed}<{remaining} {rate_inv_fmt}{postfix}",
 }
+
+
+class ActionGroupAccuracy(TypedDict):
+    single_person_acc: float
+    two_person_acc: float
+
+
+class ClassificationMetrics(ActionGroupAccuracy):
+    single_person_samples: int
+    two_person_samples: int
+    confusion_matrix: torch.Tensor
+    normalized_confusion_matrix: torch.Tensor
 
 
 def prepare_standardization_stats(
@@ -32,11 +45,15 @@ def standardize_batch(
     x: dict[str, torch.Tensor],
     stats: dict[str, dict[str, torch.Tensor]] | None,
 ) -> dict[str, torch.Tensor]:
+    person_valid = x["person_mask"].unsqueeze(-1).unsqueeze(-1)
+
     if stats is None:
+        x["global_joint"] = x["joint"]
         return x
 
-    x["joint"].sub_(stats["joint"]["mean"].view(1, 1, 1, 1, -1))
-    x["joint"].div_(stats["joint"]["std"].view(1, 1, 1, 1, -1))
+    x["global_joint"] = (
+        x["joint"] - stats["joint"]["mean"].view(1, 1, 1, 1, -1)
+    ) / stats["joint"]["std"].view(1, 1, 1, 1, -1)
     x["bone"].sub_(stats["bone"]["mean"].view(1, 1, 1, 1, -1))
     x["bone"].div_(stats["bone"]["std"].view(1, 1, 1, 1, -1))
     x["interaction"].sub_(stats["interaction"]["mean"].view(1, 1, 1, -1))
@@ -44,10 +61,9 @@ def standardize_batch(
     x["orientation"].sub_(stats["orientation"]["mean"].view(1, 1, 4, -1))
     x["orientation"].div_(stats["orientation"]["std"].view(1, 1, 4, -1))
 
-    person_valid = x["person_mask"].unsqueeze(-1).unsqueeze(-1)
     interaction_valid = x["interaction_mask"].unsqueeze(-1).unsqueeze(-1)
     orientation_valid = x["orientation_mask"].unsqueeze(-1)
-    x["joint"].mul_(person_valid)
+    x["global_joint"].mul_(person_valid)
     x["bone"].mul_(person_valid)
     x["interaction"].mul_(interaction_valid)
     x["orientation"].mul_(orientation_valid)
@@ -70,7 +86,7 @@ def run_one_epoch(
 ) -> tuple[
     float,
     float,
-    dict[str, float] | None,
+    ActionGroupAccuracy | None,
     torch.Tensor | None,
     torch.Tensor | None,
 ]:
@@ -84,8 +100,8 @@ def run_one_epoch(
     single_person_samples = torch.zeros((), dtype=torch.long, device=device)
     two_person_samples = torch.zeros((), dtype=torch.long, device=device)
     total_samples = 0
-    all_targets = []
-    all_predictions = []
+    all_targets: list[torch.Tensor] = []
+    all_predictions: list[torch.Tensor] = []
 
     iterator = loader
 
@@ -100,17 +116,12 @@ def run_one_epoch(
         )
 
     for batch_idx, (x, lengths, y) in enumerate(iterator):
-        if isinstance(x, dict):
-            x = {
-                key: value.to(device, non_blocking=True)
-                for key, value in x.items()
-            }
-        else:
-            x = x.to(device, non_blocking=True)
-
+        x = {
+            key: value.to(device, non_blocking=True)
+            for key, value in x.items()
+        }
         y = y.to(device, non_blocking=True)
-        if isinstance(x, dict):
-            x = standardize_batch(x, standardization_stats)
+        x = standardize_batch(x, standardization_stats)
 
         with torch.set_grad_enabled(is_train):
             logits = model(x, lengths)
@@ -164,7 +175,7 @@ def run_one_epoch(
     ).cpu().tolist()
     avg_loss, top1_acc = final_metrics
 
-    group_metrics = None
+    group_metrics: ActionGroupAccuracy | None = None
     if two_person_class_mask is not None:
         group_values = torch.stack(
             [
@@ -187,7 +198,7 @@ def build_classification_metrics(
     predictions: torch.Tensor,
     num_classes: int,
     two_person_class_ids: Sequence[int],
-) -> dict[str, object]:
+) -> ClassificationMetrics:
     flat_indices = targets.long() * num_classes + predictions.long()
     confusion_matrix = torch.bincount(
         flat_indices,
@@ -239,7 +250,7 @@ def train_model(
     scheduler_min_lr: float = 1e-6,
     best_acc_eps: float = 1e-6,
     best_loss_eps: float = 1e-6,
-) -> tuple[nn.Module, dict[str, object], float, float, float, dict[str, object]]:
+) -> tuple[nn.Module, dict[str, object], float, float, float, ClassificationMetrics]:
     """
     Train with train_loader, select the best checkpoint by val_loader,
     and evaluate the official test_loader only once after training.

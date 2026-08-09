@@ -16,7 +16,8 @@ from dataset import (
     preload_all_shards,
 )
 from engine import train_model
-from model import FourStreamsSelfAttention_BiLSTM_Classifier
+from local_semantic_feature import LOCAL_RELATION_COUNT
+from model import DualPathLocalSemanticBiLSTMClassifier
 from plots import (
     plot_action_group_accuracy_history,
     plot_normalized_confusion_matrix,
@@ -65,7 +66,7 @@ def main() -> None:
     actual_tokens = (interaction_tokens, orientation_tokens)
     if actual_channels != expected_channels or actual_tokens != expected_tokens:
         raise ValueError(
-            "This no-acc project expects feature channels "
+            "This V4.1 model expects feature channels "
             f"joint/bone/interaction/orientation={expected_channels}, "
             f"but got {actual_channels}; interaction/orientation tokens "
             f"should be {expected_tokens}, but got {actual_tokens}. "
@@ -92,6 +93,7 @@ def main() -> None:
         seed=CONFIG["val_seed"],
     )
 
+    print(f"Model version: {CONFIG['model_version']} | data version: {CONFIG['data_version']}")
     print(f"Protocol: {protocol}")
     print(f"Official train samples: {len(official_train_indices)}")
     print(f"Actual train samples: {len(train_indices)}")
@@ -99,7 +101,15 @@ def main() -> None:
     print(f"Validation {val_group_name} IDs: {val_group_ids}")
     print(f"Official test samples: {len(official_test_indices)}")
     print(f"Classes: {num_classes}")
-    print(f"Feature channels: joint={joint_channels}, bone={bone_channels}, interaction={interaction_channels}")
+    print(
+        f"Feature channels: joint={joint_channels}, bone={bone_channels}, "
+        f"interaction={interaction_channels}, orientation={orientation_channels}"
+    )
+    print(
+        f"Local semantic branch: relations={LOCAL_RELATION_COUNT} | "
+        f"d_model={CONFIG['local_d_model']} | "
+        f"kernels={tuple(CONFIG['local_temporal_kernels'])}"
+    )
     if CONFIG.get("use_length_bucket_sampler", True):
         print("Batch sampler: length-bucket")
     elif CONFIG.get("use_shard_batch_sampler", False):
@@ -163,7 +173,7 @@ def main() -> None:
         worker_init=init_worker,
     )
 
-    model = FourStreamsSelfAttention_BiLSTM_Classifier(
+    model = DualPathLocalSemanticBiLSTMClassifier(
         hidden_size=CONFIG["hidden_size"],
         num_layers=CONFIG["num_layers"],
         num_classes=num_classes,
@@ -172,13 +182,19 @@ def main() -> None:
         d_model=CONFIG["d_model"],
         self_attn_nhead=CONFIG["self_attn_nhead"],
         stream_attn_nhead=CONFIG["stream_attn_nhead"],
-        joint_in_channels=joint_channels,
-        bone_in_channels=bone_channels,
-        interaction_in_channels=interaction_channels,
-        orientation_in_channels=orientation_channels,
+        local_d_model=CONFIG["local_d_model"],
+        local_attn_nhead=CONFIG["local_attn_nhead"],
+        local_ffn_dim=CONFIG["local_ffn_dim"],
+        local_temporal_kernels=CONFIG["local_temporal_kernels"],
     ).to(device)
 
     print(model)
+    trainable_parameters = sum(
+        parameter.numel()
+        for parameter in model.parameters()
+        if parameter.requires_grad
+    )
+    print(f"Trainable parameters: {trainable_parameters:,}")
 
     two_person_class_ids = sorted(
         action_to_class[action_id]
@@ -249,6 +265,8 @@ def main() -> None:
         "class_to_action": class_to_action,
         "num_classes": num_classes,
         "protocol": protocol,
+        "model_version": CONFIG["model_version"],
+        "data_version": CONFIG["data_version"],
         "config": CONFIG,
         "standardization_stats": standardization_stats,
         "best_val_acc": best_val_acc,
@@ -263,10 +281,10 @@ def main() -> None:
         "official_test_confusion_matrix": test_metrics["confusion_matrix"],
         "two_person_action_ids": sorted(NTU120_TWO_PERSON_ACTION_IDS),
         "history": history,
-        "model_name": "FourStreamsSelfAttention_BiLSTM_Classifier",
+        "model_name": "DualPathLocalSemanticBiLSTMClassifier",
     }
 
-    save_path = output_dir / f"two_person_bilstm_{protocol}.pth"
+    save_path = output_dir / f"dual_path_local_semantic_{protocol}.pth"
     torch.save(save_payload, save_path)
     print(f"Saved to: {save_path}")
 

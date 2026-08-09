@@ -2,7 +2,7 @@
 
 [English version](./README.md)
 
-本项目基于 **NTU RGB+D 120** 数据集实现仅使用骨骼数据的动作识别流程。V3.6 构建四路特征，并使用 self-attention + Bi-LSTM 分类器完成官方 XSub 和 XSet 协议训练与测试。
+本项目基于 **NTU RGB+D 120** 数据集实现仅使用骨骼数据的动作识别流程。V4.1 保留 V3.6 四流 Bi-LSTM 主干，并加入专门面向细粒度动作的局部语义时序分支。
 
 输入仅限 NTU 骨骼数据：
 
@@ -14,14 +14,17 @@
 
 ---
 
-## 1. V3.6 概览
+## 1. V4.1 概览
 
 当前模型：
 
 ```text
-FourStreamsSelfAttention_BiLSTM_Classifier
+DualPathLocalSemanticBiLSTMClassifier
+MODEL_VERSION = "v4.1"
 DATA_VERSION = "v3.6"
 ```
+
+V4.1 直接复用 V3.6 shard。在 GPU 上从已有 joint 实时构造每个人的 33 个手部、躯干、髋部、脚踝、脚部和角度关系，不重复保存关系张量。关系 token 通过 Cross-Attention 查询同一人物的关节，再经过并行 3/5/9 帧时间卷积和独立池化，最后与全局 Bi-LSTM 特征进行门控后期融合。
 
 ### 1.1 与 V3.1 对比
 
@@ -35,14 +38,14 @@ DATA_VERSION = "v3.6"
 | 评估指标 | 总体 Top-1 | 总体、单人、双人、归一化混淆矩阵 |
 | 数据流程 | 大型 shard 和可选预加载 | Linux 多进程、长度分桶、worker 线程和预取调优 |
 
-### 1.2 官方测试结果
+### 1.2 V3.6 基线结果
 
 | 协议 | V3.1 总体 | V3.6 总体 | 变化 | V3.6 单人 | V3.6 双人 |
 |---|---:|---:|---:|---:|---:|
 | XSet | 66.60% | 66.02% | -0.58 个百分点 | 63.21% | 76.20% |
 | XSub | 66.10% | 68.68% | +2.58 个百分点 | 65.16% | 80.50% |
 
-V3.6 使用了更严格的整组验证集划分，因此相对 V3.1 的变化同时包含模型升级和模型选择方式变化，不能视为单独的结构消融结果。
+V4.1 在完成训练前不报告结果。V3.6 使用了更严格的整组验证集划分，因此相对 V3.1 的变化同时包含模型升级和模型选择方式变化，不能视为单独的结构消融结果。
 
 ### 1.3 混淆矩阵分析
 
@@ -78,8 +81,9 @@ V3.6 使用了更严格的整组验证集划分，因此相对 V3.1 的变化同
 -> joint、bone、interaction、orientation 四路特征
 -> 置信度感知的 token self-attention 和池化
 -> 四流 self-attention 融合
--> packed Bi-LSTM
--> temporal attention pooling
+-> packed Bi-LSTM -> 全局 temporal attention
+-> 33 个局部语义关系 -> Cross-Attention -> 3/5/9 帧时间编码
+-> 局部 temporal attention -> 门控后期融合
 -> 120 类动作预测
 ```
 
@@ -100,6 +104,8 @@ V3.6 使用了更严格的整组验证集划分，因此相对 V3.1 的变化同
 | `joint_confidence` | `[T, 2, 25]` | NTU 关节跟踪置信度 |
 | `person_mask` | `[T, 2]` | 有效人物 |
 | `orientation_mask` | `[T, 4]` | 有效朝向 token |
+
+局部分支在运行时根据 `joint`、`joint_confidence` 和 `person_mask` 推导 `[T, 2, 33, 8]` 关系 token，不写入 shard，从而避免增加约 45% 的浮点输入数据。
 
 ### 3.1 Joint 和 Bone 流
 
@@ -161,15 +167,28 @@ orientation_frame
 
 joint 和 bone 每帧各有 50 个 token，interaction 有 51 个 token，orientation 有 4 个独立投影的 token。每一路都执行 self-attention 和置信度感知池化。
 
-四个 stream token 通过 stream-level self-attention 融合，同时保留各流原始特征：
+四个 stream token 通过 stream-level self-attention 融合，同时保留各流原始特征，构成全局路径：
 
 ```text
 concat[joint, bone, interaction, orientation, fused]
 -> projection
 -> packed Bi-LSTM
--> temporal attention
--> classifier + has_interaction 标记
+-> 全局 temporal attention -> [B, 256]
 ```
+
+局部路径与其并行：
+
+```text
+归一化关节位置和速度
+-> 每个人 33 个局部语义关系
+-> 关系查询关节 Cross-Attention
+-> 核大小为 3、5、9 的深度可分离 Conv1d
+-> 置信度感知的关系和时间池化 -> [B, 64]
+```
+
+局部特征经过可学习的 64 维门控。分类器接收 `[global, gated_local, has_interaction]`，形状为 `[B, 321]`。
+
+在默认的 120 类配置下，V4.1 共有 532,098 个可训练参数。
 
 最近一次 forward 的池化权重保存在 `model.last_attention`。
 
@@ -188,6 +207,8 @@ ntu_preprocessed/<protocol>_v3.6/
 ```
 
 shard 保存拼接后的特征、mask、offsets 和标签；样本 setup/subject ID 保存于 `split_meta.pt`。完成特征构建后，不重复保存原始骨骼和 body metadata。
+
+已有兼容的 V3.6 shard 时，V4.1 不需要重新运行预处理。
 
 验证集只从官方训练分区中选取：
 
@@ -215,6 +236,10 @@ batch_size = 64
 hidden_size = 128
 num_layers = 1
 d_model = 64
+local_d_model = 64
+local_attn_nhead = 4
+local_ffn_dim = 128
+local_temporal_kernels = (3, 5, 9)
 dropout = 0.3
 lr = 1e-3
 weight_decay = 1e-4
@@ -240,7 +265,7 @@ CONFIG["preprocess_save_root"] = "./ntu_preprocessed"
 CONFIG["missing_file"] = "./NTU_RGBD120_samples_with_missing_skeletons.txt"
 ```
 
-先预处理，再训练：
+仅在不存在 V3.6 shard 时运行预处理，然后训练：
 
 ```bash
 python data_preprocess.py
@@ -258,9 +283,10 @@ feature_utils.py       mask、归一化、速度
 joint_feature.py       joint 流
 bone_feature.py        bone 流
 interaction_feature.py interaction 和 orientation 流
+local_semantic_feature.py 33 种关系的向量化构造
 data_preprocess.py     并行预处理和 shard 保存
 dataset.py             shard 读取、标准化、长度分桶、padding
-model.py               四流 self-attention + Bi-LSTM 分类器
+model.py               全局—局部双路径分类器
 engine.py              训练、分组指标、早停和测试
 main.py                训练入口和输出保存
 plots.py               曲线、混淆矩阵和指标 CSV
@@ -273,8 +299,8 @@ plots.py               曲线、混淆矩阵和指标 CSV
 每个协议目录包含：
 
 ```text
-outputs_v3.6/Xset/ 或 outputs_v3.6/Xsub/
-  two_person_bilstm_<protocol>.pth
+outputs_v4.1/Xset/ 或 outputs_v4.1/Xsub/
+  dual_path_local_semantic_<protocol>.pth
   training_history.png
   action_group_accuracy_history.png
   normalized_confusion_matrix.png

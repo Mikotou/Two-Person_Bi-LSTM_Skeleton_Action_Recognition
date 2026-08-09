@@ -34,7 +34,7 @@ CHUNKSIZE = max(1, int(CONFIG.get("preprocess_chunksize", 4)))
 START_METHOD = str(CONFIG.get("preprocess_start_method", "fork"))
 MISSING_FILE = Path(CONFIG["missing_file"]) if CONFIG.get("missing_file") else None
 
-# Fixed no-acceleration V3 feature sizes.
+# Fixed feature sizes shared by V3.6 data and the V4.1 model.
 JOINT_DIM = 6          # xyz 3 + velocity 3
 BONE_DIM = 8           # vector 3 + length 1 + velocity 3 + adjacent cosine 1
 INTERACTION_DIM = 8    # relation 3 + distance 1 + velocity 3 + extra 1
@@ -246,18 +246,13 @@ def save_shard(samples: list[dict[str, Any]], shard_root: Path, shard_idx: int) 
     """Save one shard and return small metadata."""
     shard_name = f"shard_{shard_idx:05d}.pt"
     block = pack_items(samples)
-    obj = {
-        "storage_format": "packed_shard_v1",
-        "shard_index": int(shard_idx),
-        "num_samples": int(block["labels"].numel()),
-        "total_frames": int(block["offsets"][-1].item()),
-        "block": block,
-    }
-    save_pt(obj, shard_root / shard_name)
+    num_samples = int(block["labels"].numel())
+    total_frames = int(block["offsets"][-1].item())
+    save_pt({"block": block}, shard_root / shard_name)
     return {
         "file": shard_name,
-        "num_samples": int(obj["num_samples"]),
-        "total_frames": int(obj["total_frames"]),
+        "num_samples": num_samples,
+        "total_frames": total_frames,
     }
 
 

@@ -2,7 +2,7 @@
 
 [中文版本](./README.zh-CN.md)
 
-This project implements a skeleton-only action recognition pipeline for the **NTU RGB+D 120** dataset. V3.6 builds four feature streams and trains a self-attention + Bi-LSTM classifier for the official XSub and XSet protocols.
+This project implements a skeleton-only action recognition pipeline for the **NTU RGB+D 120** dataset. V4.1 keeps the V3.6 four-stream Bi-LSTM backbone and adds a parallel local-semantic temporal branch for fine-grained actions.
 
 The input is limited to NTU skeleton data:
 
@@ -14,14 +14,17 @@ The input is limited to NTU skeleton data:
 
 ---
 
-## 1. V3.6 Summary
+## 1. V4.1 Summary
 
 Current model:
 
 ```text
-FourStreamsSelfAttention_BiLSTM_Classifier
+DualPathLocalSemanticBiLSTMClassifier
+MODEL_VERSION = "v4.1"
 DATA_VERSION = "v3.6"
 ```
+
+V4.1 reuses V3.6 shards. It builds 33 intra-person hand, body, hip, ankle, foot, and angle relations on the GPU without storing redundant relation tensors. Relation tokens query same-person joints through cross-attention, pass through parallel 3/5/9-frame temporal convolutions, and are pooled independently before gated late fusion with the global Bi-LSTM feature.
 
 ### 1.1 Compared with V3.1
 
@@ -35,14 +38,14 @@ DATA_VERSION = "v3.6"
 | Evaluation | Overall Top-1 | Overall, single-person, two-person, normalized confusion matrix |
 | Data pipeline | Large shards with optional preload | Linux multiprocessing, length buckets, worker thread/prefetch tuning |
 
-### 1.2 Official Test Results
+### 1.2 V3.6 Baseline Results
 
 | Protocol | V3.1 overall | V3.6 overall | Change | V3.6 single-person | V3.6 two-person |
 |---|---:|---:|---:|---:|---:|
 | XSet | 66.60% | 66.02% | -0.58 pp | 63.21% | 76.20% |
 | XSub | 66.10% | 68.68% | +2.58 pp | 65.16% | 80.50% |
 
-V3.6 uses a stricter group-based validation split, so the change from V3.1 reflects both model upgrades and a different model-selection procedure; it is not an isolated architecture ablation.
+V4.1 results are not reported before training. V3.6 uses a stricter group-based validation split, so the change from V3.1 reflects both model upgrades and a different model-selection procedure; it is not an isolated architecture ablation.
 
 ### 1.3 Confusion Matrix Summary
 
@@ -78,8 +81,9 @@ Raw NTU .skeleton files
 -> joint, bone, interaction, orientation streams
 -> confidence-aware token self-attention and pooling
 -> four-stream self-attention fusion
--> packed Bi-LSTM
--> temporal attention pooling
+-> packed Bi-LSTM -> global temporal attention
+-> 33 local semantic relations -> cross-attention -> 3/5/9-frame temporal encoder
+-> local temporal attention -> gated late fusion
 -> 120-class prediction
 ```
 
@@ -100,6 +104,8 @@ Each preprocessed sample contains:
 | `joint_confidence` | `[T, 2, 25]` | NTU tracking confidence |
 | `person_mask` | `[T, 2]` | valid persons |
 | `orientation_mask` | `[T, 4]` | valid orientation tokens |
+
+The local branch derives `[T, 2, 33, 8]` relation tokens at runtime from `joint`, `joint_confidence`, and `person_mask`. They are not stored in shards, avoiding about 45% extra floating-point input data.
 
 ### 3.1 Joint and Bone Streams
 
@@ -161,15 +167,28 @@ orientation_frame
 
 Joint and bone streams contain 50 tokens per frame. The interaction stream contains 51 tokens and the orientation stream contains 4 token-specific projections. Each stream applies self-attention and confidence-aware pooling.
 
-Four stream tokens are fused by stream-level self-attention. The original stream features and attended feature are retained:
+Four stream tokens are fused by stream-level self-attention. The original stream features and attended feature form the global path:
 
 ```text
 concat[joint, bone, interaction, orientation, fused]
 -> projection
 -> packed Bi-LSTM
--> temporal attention
--> classifier + has_interaction flag
+-> global temporal attention -> [B, 256]
 ```
+
+The local path runs in parallel:
+
+```text
+normalized joint position/velocity
+-> 33 semantic relations per person
+-> relation-to-joint cross-attention
+-> depthwise-separable Conv1d with kernels 3, 5, and 9
+-> confidence-aware relation and temporal pooling -> [B, 64]
+```
+
+The local feature is controlled by a learned 64-dimensional gate. The classifier receives `[global, gated_local, has_interaction]` with shape `[B, 321]`.
+
+With the default 120-class configuration, V4.1 has 532,098 trainable parameters.
 
 The model stores its latest pooling weights in `model.last_attention`.
 
@@ -188,6 +207,8 @@ ntu_preprocessed/<protocol>_v3.6/
 ```
 
 Shards store concatenated features, masks, offsets, and labels. Sample setup and subject IDs are stored in `split_meta.pt`. Raw skeletons and body metadata are not duplicated after feature construction.
+
+V4.1 does not require preprocessing again when compatible V3.6 shards already exist.
 
 Validation is selected only from the official training partition:
 
@@ -215,6 +236,10 @@ batch_size = 64
 hidden_size = 128
 num_layers = 1
 d_model = 64
+local_d_model = 64
+local_attn_nhead = 4
+local_ffn_dim = 128
+local_temporal_kernels = (3, 5, 9)
 dropout = 0.3
 lr = 1e-3
 weight_decay = 1e-4
@@ -240,7 +265,7 @@ CONFIG["preprocess_save_root"] = "./ntu_preprocessed"
 CONFIG["missing_file"] = "./NTU_RGBD120_samples_with_missing_skeletons.txt"
 ```
 
-Preprocess, then train:
+Preprocess only when V3.6 shards do not exist, then train:
 
 ```bash
 python data_preprocess.py
@@ -258,9 +283,10 @@ feature_utils.py       masks, normalization, velocity
 joint_feature.py       joint stream
 bone_feature.py        bone stream
 interaction_feature.py interaction and orientation streams
+local_semantic_feature.py vectorized 33-relation token construction
 data_preprocess.py     parallel preprocessing and shard saving
 dataset.py             shard loading, standardization, length buckets, padding
-model.py               four-stream self-attention + Bi-LSTM classifier
+model.py               global-local dual-path classifier
 engine.py              training, grouped metrics, early stopping, evaluation
 main.py                entry point and output saving
 plots.py               curves, confusion matrix, metric CSV files
@@ -273,8 +299,8 @@ plots.py               curves, confusion matrix, metric CSV files
 Each protocol output folder contains:
 
 ```text
-outputs_v3.6/Xset/ or outputs_v3.6/Xsub/
-  two_person_bilstm_<protocol>.pth
+outputs_v4.1/Xset/ or outputs_v4.1/Xsub/
+  dual_path_local_semantic_<protocol>.pth
   training_history.png
   action_group_accuracy_history.png
   normalized_confusion_matrix.png
