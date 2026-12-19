@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+*.tmp
+
+# Local datasets and experiment artifacts.
+skeleton_data/
+ntu_preprocessed/
+outputs_*/
+
+# Temporary inspection and generated build files.
+tmp/
+
+# Local experiments, model checkpoints and defence materials
+/Outputs/
+/Deliverables/
+/.presentation_build/
+/.chart-data-*/
+*.pth
+*.pt
+*.skeleton
+*.zip

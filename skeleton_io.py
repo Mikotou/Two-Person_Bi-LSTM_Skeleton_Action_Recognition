@@ -66,10 +66,9 @@ def load_missing_names(missing_file: Path | None) -> set[str]:
         return {Path(line.strip()).stem for line in f if line.strip()}
 
 
-def read_two_person_xyz(file_path: Path) -> tuple[torch.Tensor, dict]:
-    """Read xyz by official body ID and return [T, 2, 25, 3]."""
+def read_two_person_xyz(file_path: Path) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read xyz and confidence in two official Body ID slots."""
     file_path = Path(file_path)
-    max_bodies_in_file = 0
 
     with open(file_path, "rb", buffering=1024 * 1024) as f:
         num_frames = int(f.readline())
@@ -79,7 +78,6 @@ def read_two_person_xyz(file_path: Path) -> tuple[torch.Tensor, dict]:
 
         for t in range(num_frames):
             num_bodies = int(f.readline())
-            max_bodies_in_file = max(max_bodies_in_file, num_bodies)
             bodies = []
             frame_body_ids = set()
 
@@ -122,11 +120,4 @@ def read_two_person_xyz(file_path: Path) -> tuple[torch.Tensor, dict]:
                 frames[t, slot] = body_xyz
                 joint_confidence[t, slot] = body_confidence
 
-    info = {
-        "num_frames": int(num_frames),
-        "max_bodies_in_file": int(max_bodies_in_file),
-        "is_single_person_only": bool(max_bodies_in_file <= 1),
-        "body_ids": selected_body_ids,
-        "joint_confidence": torch.from_numpy(joint_confidence),
-    }
-    return torch.from_numpy(frames), info
+    return torch.from_numpy(frames), torch.from_numpy(joint_confidence)

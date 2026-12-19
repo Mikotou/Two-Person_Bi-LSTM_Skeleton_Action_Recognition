@@ -4,7 +4,8 @@ import torch
 
 MAX_BODIES = 2
 
-# Common NTU 25-slot bone definition.
+# Project 25-slot bone topology used by the reported V4.5 experiments.
+# HandTip -> Hand -> Wrist chains are retained for backward compatibility.
 # Pair means: bone[joint] = joint[joint] - joint[parent].
 NTU_BONE_PAIRS_1BASED = [
     (1, 2), (2, 21), (3, 21), (4, 3),

@@ -34,7 +34,6 @@ CHUNKSIZE = max(1, int(CONFIG.get("preprocess_chunksize", 4)))
 START_METHOD = str(CONFIG.get("preprocess_start_method", "fork"))
 MISSING_FILE = Path(CONFIG["missing_file"]) if CONFIG.get("missing_file") else None
 
-# Fixed feature sizes shared by V3.6 data and the V4.1 model.
 JOINT_DIM = 6          # xyz 3 + velocity 3
 BONE_DIM = 8           # vector 3 + length 1 + velocity 3 + adjacent cosine 1
 INTERACTION_DIM = 8    # relation 3 + distance 1 + velocity 3 + extra 1
@@ -115,7 +114,7 @@ def build_features(
 ) -> dict[str, Any]:
     """Build all streams for one sample."""
     person_mask = two_person_valid_mask(raw_x)
-    joint, joint_xyz = build_joint_stream(raw_x, person_mask)
+    joint, joint_xyz = build_joint_stream(raw_x, person_mask, joint_confidence)
     bone = build_bone_stream(joint_xyz, person_mask, compute_velocity)
     interaction = build_interaction_stream(
         raw_x,
@@ -146,8 +145,8 @@ def process_file(file_path_str: str) -> dict[str, Any]:
         if action_id < 1 or action_id > NUM_CLASSES:
             return {"status": "skip", "file": file_path.name}
 
-        raw_x, skeleton_info = read_two_person_xyz(file_path)
-        features = build_features(raw_x, skeleton_info["joint_confidence"])
+        raw_x, joint_confidence = read_two_person_xyz(file_path)
+        features = build_features(raw_x, joint_confidence)
         arrays = {name: value.numpy() for name, value in features.items()}
         return {
             "status": "ok",
@@ -177,31 +176,10 @@ def iter_parallel_results(
         yield from pool.imap(process_file, batch, chunksize=CHUNKSIZE)
 
 
-def empty_block() -> dict[str, torch.Tensor]:
-    """Create an empty shard block."""
-    return {
-        "joint_data": torch.empty((0, 2, 25, JOINT_DIM), dtype=torch.float32),
-        "bone_data": torch.empty((0, 2, 25, BONE_DIM), dtype=torch.float32),
-        "interaction_data": torch.empty((0, 51, INTERACTION_DIM), dtype=torch.float32),
-        "orientation_data": torch.empty(
-            (0, ORIENTATION_TOKENS, ORIENTATION_DIM),
-            dtype=torch.float32,
-        ),
-        "joint_confidence_data": torch.empty((0, 2, 25), dtype=torch.float32),
-        "person_mask_data": torch.empty((0, 2), dtype=torch.bool),
-        "orientation_mask_data": torch.empty(
-            (0, ORIENTATION_TOKENS),
-            dtype=torch.bool,
-        ),
-        "offsets": torch.zeros((1,), dtype=torch.long),
-        "labels": torch.empty((0,), dtype=torch.long),
-    }
-
-
 def pack_items(samples: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
     """Pack variable-length samples into one shard."""
     if not samples:
-        return empty_block()
+        raise ValueError("Cannot pack an empty shard.")
 
     joint_list = []
     bone_list = []
@@ -389,7 +367,7 @@ def prepare_official_dataset() -> None:
         "num_classes": NUM_CLASSES,
         "storage_format": "sharded_blocks",
         "data_version": DATA_VERSION,
-        "shard_root": str(shard_root),
+        "joint_coordinate_system": "sequence_body_canonical",
         "shard_files": shard_files,
         "index_map": index_map,
         "sample_labels": sample_labels,
@@ -413,7 +391,7 @@ def prepare_official_dataset() -> None:
             "interaction": "relative vector + distance + velocity + extra",
             "orientation": "person-1 + person-2 + line + relative-angle tokens",
             "joint_confidence": "NTU tracking state mapped to 0.0, 0.5, 1.0",
-            "note": "no acceleration; large blocks; normal global shuffle during training",
+            "note": "no acceleration; large shards; length-bucket sampling is configurable",
         },
         "total_samples": len(sample_labels),
         "total_frames": int(total_frames),

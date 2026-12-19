@@ -69,7 +69,7 @@ class TemporalAttention(nn.Module):
         outputs: torch.Tensor,
         valid_mask: torch.Tensor,
         confidence: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         scores = self.score(outputs).squeeze(-1)  # [B, T]
         if confidence is not None:
             if confidence.shape != valid_mask.shape:
@@ -79,7 +79,8 @@ class TemporalAttention(nn.Module):
                 )
             confidence = confidence.to(outputs.dtype).clamp(0.0, 1.0)
             scores = scores + torch.log(confidence.clamp_min(1e-6))
-        return _masked_attention_pool(outputs, scores, valid_mask)
+        pooled, _ = _masked_attention_pool(outputs, scores, valid_mask)
+        return pooled
 
 
 class SelfAttentionPooling(nn.Module):
@@ -201,15 +202,13 @@ class SelfAttentionPooling(nn.Module):
         tokens: torch.Tensor,
         token_mask: torch.Tensor,
         token_confidence: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         """
         tokens:           [B, T, N, C]
         token_mask:       [B, T, N], True means valid token.
         token_confidence: [B, T, N].
 
-        return:
-            pooled:     [B, T, D]
-            pool_alpha: [B, T, N]
+        return: [B, T, D]
         """
         B, T, N, C = tokens.shape
         if N != self.num_tokens:
@@ -235,8 +234,6 @@ class SelfAttentionPooling(nn.Module):
         key_padding_mask = key_padding_mask.clone()
         key_padding_mask[~flat_has_valid] = False
 
-        # need_weights=False saves memory during training. Token importance is
-        # still available from pool_alpha.
         attn_out, _ = self.self_attn(
             x,
             x,
@@ -249,16 +246,12 @@ class SelfAttentionPooling(nn.Module):
 
         pool_scores = self.pool_score(x).squeeze(-1)
         pool_scores = pool_scores + torch.log(flat_confidence.clamp_min(1e-6))
-        pooled, pool_alpha = _masked_attention_pool(
+        pooled, _ = _masked_attention_pool(
             x,
             pool_scores,
             flat_mask,
         )
-
-        pooled = pooled.reshape(B, T, self.d_model)
-        pool_alpha = pool_alpha.reshape(B, T, N)
-
-        return pooled, pool_alpha
+        return pooled.reshape(B, T, self.d_model)
 
 
 class OrientationSelfAttentionPooling(nn.Module):
@@ -308,7 +301,7 @@ class OrientationSelfAttentionPooling(nn.Module):
         tokens: torch.Tensor,
         token_mask: torch.Tensor,
         token_confidence: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         B, T, N, C = tokens.shape
         if N != self.num_tokens:
             raise ValueError(f"Expected {self.num_tokens} tokens, got {N}")
@@ -345,15 +338,12 @@ class OrientationSelfAttentionPooling(nn.Module):
 
         pool_scores = self.pool_score(x).squeeze(-1)
         pool_scores = pool_scores + torch.log(flat_confidence.clamp_min(1e-6))
-        pooled, pool_alpha = _masked_attention_pool(
+        pooled, _ = _masked_attention_pool(
             x,
             pool_scores,
             flat_mask,
         )
-        return (
-            pooled.reshape(B, T, self.d_model),
-            pool_alpha.reshape(B, T, N),
-        )
+        return pooled.reshape(B, T, self.d_model)
 
 
 class StreamSelfAttentionFusion(nn.Module):
@@ -396,7 +386,7 @@ class StreamSelfAttentionFusion(nn.Module):
         frame_mask: torch.Tensor,
         interaction_mask: torch.Tensor,
         orientation_frame_mask: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         B, T, D = joint_frame.shape
 
         streams = torch.stack(
@@ -432,16 +422,13 @@ class StreamSelfAttentionFusion(nn.Module):
         )
         x = self.norm(flat_streams + self.dropout(attn_out))
 
-        fused, alpha = _masked_attention_pool(
+        fused, _ = _masked_attention_pool(
             x,
             self.pool_score(x).squeeze(-1),
             flat_mask,
         )
 
-        fused = fused.reshape(B, T, D)
-        alpha = alpha.reshape(B, T, 4)
-
-        return fused, alpha
+        return fused.reshape(B, T, D)
 
 
 class BiLSTMTemporalEncoder(nn.Module):
@@ -478,7 +465,7 @@ class BiLSTMTemporalEncoder(nn.Module):
         x: torch.Tensor,
         lengths: torch.Tensor,
         frame_mask: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         T = x.shape[1]
         x = self.input_norm(x)
 
@@ -491,8 +478,7 @@ class BiLSTMTemporalEncoder(nn.Module):
         packed_out, _ = self.lstm(packed)
         outputs, _ = pad_packed_sequence(packed_out, batch_first=True, total_length=T)
 
-        context, alpha = self.temporal_attention(outputs, frame_mask)
-        return context, alpha
+        return self.temporal_attention(outputs, frame_mask)
 
 
 class LocalSemanticCrossAttention(nn.Module):
@@ -637,6 +623,74 @@ class LocalSemanticCrossAttention(nn.Module):
         return encoded.reshape(B, T, P, R, self.d_model)
 
 
+class DepthwiseTemporalBranch(nn.Module):
+    def __init__(self, d_model: int, kernel_size: int) -> None:
+        super().__init__()
+        self.layers = nn.Sequential(
+            nn.Conv1d(
+                d_model,
+                d_model,
+                kernel_size=kernel_size,
+                padding=kernel_size // 2,
+                groups=d_model,
+            ),
+            nn.GELU(),
+            nn.Conv1d(d_model, d_model, kernel_size=1),
+            nn.GELU(),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.layers(x)
+
+
+class MultiScaleLocalTemporalEncoder(nn.Module):
+    def __init__(
+        self,
+        d_model: int,
+        kernel_sizes: Sequence[int],
+        dropout: float,
+    ) -> None:
+        super().__init__()
+        kernel_sizes = tuple(int(size) for size in kernel_sizes)
+        if not kernel_sizes or any(size <= 0 or size % 2 == 0 for size in kernel_sizes):
+            raise ValueError(f"Temporal kernel sizes must be positive odd integers, got {kernel_sizes}")
+
+        self.d_model = int(d_model)
+        self.branches = nn.ModuleList(
+            [DepthwiseTemporalBranch(self.d_model, size) for size in kernel_sizes]
+        )
+        self.scale_projection = nn.Conv1d(
+            len(kernel_sizes) * self.d_model,
+            self.d_model,
+            kernel_size=1,
+        )
+        self.norm = nn.LayerNorm(self.d_model)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        relation_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        B, T, P, R, D = tokens.shape
+        if D != self.d_model:
+            raise ValueError(f"Expected local feature dimension {self.d_model}, got {D}")
+        if relation_mask.shape != tokens.shape[:-1]:
+            raise ValueError(
+                f"Expected relation mask {tuple(tokens.shape[:-1])}, "
+                f"got {tuple(relation_mask.shape)}"
+            )
+
+        mask = relation_mask.bool().unsqueeze(-1)
+        tokens = tokens * mask.to(tokens.dtype)
+        temporal = tokens.permute(0, 2, 3, 4, 1).reshape(B * P * R, D, T)
+        multi_scale = torch.cat([branch(temporal) for branch in self.branches], dim=1)
+        temporal = temporal + self.dropout(self.scale_projection(multi_scale))
+        temporal = temporal.reshape(B, P, R, D, T).permute(0, 4, 1, 2, 3)
+        temporal = self.norm(temporal)
+        return temporal * mask.to(temporal.dtype)
+
+
 class LocalRelationAttentionPooling(nn.Module):
     def __init__(self, d_model: int, dropout: float) -> None:
         super().__init__()
@@ -653,7 +707,7 @@ class LocalRelationAttentionPooling(nn.Module):
         tokens: torch.Tensor,
         relation_mask: torch.Tensor,
         relation_confidence: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         B, T, P, R, D = tokens.shape
         if relation_mask.shape != tokens.shape[:-1]:
             raise ValueError(
@@ -665,218 +719,18 @@ class LocalRelationAttentionPooling(nn.Module):
                 f"Expected relation confidence {tuple(tokens.shape[:-1])}, "
                 f"got {tuple(relation_confidence.shape)}"
             )
-        flat_tokens = tokens.reshape(B * T * P, R, D)
-        flat_mask = relation_mask.reshape(B * T * P, R).bool()
-        flat_confidence = relation_confidence.reshape(B * T * P, R).to(tokens.dtype)
+        flat_tokens = tokens.reshape(B * T, P * R, D)
+        flat_mask = relation_mask.reshape(B * T, P * R).bool()
+        flat_confidence = relation_confidence.reshape(B * T, P * R).to(tokens.dtype)
 
         scores = self.score(flat_tokens).squeeze(-1)
         scores = scores + torch.log(flat_confidence.clamp_min(1e-6))
         pooled, alpha = _masked_attention_pool(flat_tokens, scores, flat_mask)
         frame_confidence = torch.sum(alpha * flat_confidence, dim=1)
         return (
-            pooled.reshape(B, T, P, D),
-            alpha.reshape(B, T, P, R),
-            frame_confidence.reshape(B, T, P),
+            pooled.reshape(B, T, D),
+            frame_confidence.reshape(B, T),
         )
-
-
-class SlidingWindowLocalBiLSTM(nn.Module):
-    def __init__(
-        self,
-        input_size: int,
-        hidden_size: int,
-        num_layers: int,
-        window_size: int,
-        window_stride: int,
-        window_samples: int,
-        dropout: float,
-    ) -> None:
-        super().__init__()
-        if hidden_size <= 0 or num_layers <= 0:
-            raise ValueError("Local BiLSTM hidden size and layer count must be positive.")
-        if window_size <= 0 or window_stride <= 0 or window_samples <= 0:
-            raise ValueError("Local window settings must be positive.")
-        if window_stride > window_size:
-            raise ValueError("Local window stride cannot exceed window size.")
-        if window_samples > window_size:
-            raise ValueError("Local window samples cannot exceed window size.")
-
-        self.input_size = int(input_size)
-        self.output_size = 2 * int(hidden_size)
-        self.window_size = int(window_size)
-        self.window_stride = int(window_stride)
-        self.window_samples = int(window_samples)
-
-        self.input_norm = nn.LayerNorm(self.input_size)
-        self.lstm = nn.LSTM(
-            input_size=self.input_size,
-            hidden_size=hidden_size,
-            num_layers=num_layers,
-            batch_first=True,
-            bidirectional=True,
-            dropout=dropout if num_layers > 1 else 0.0,
-        )
-        self.output_dropout = nn.Dropout(dropout)
-        self.window_temporal_attention = TemporalAttention(
-            hidden_size=self.output_size,
-            attn_size=self.output_size,
-        )
-        self.window_attention = TemporalAttention(
-            hidden_size=self.output_size,
-            attn_size=self.output_size,
-        )
-
-    def forward(
-        self,
-        frames: torch.Tensor,
-        frame_mask: torch.Tensor,
-        frame_confidence: torch.Tensor,
-        lengths: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if frames.ndim != 4:
-            raise ValueError(f"Expected local frames [B, T, P, D], got {tuple(frames.shape)}")
-        B, T, P, D = frames.shape
-        if D != self.input_size:
-            raise ValueError(f"Expected local feature dimension {self.input_size}, got {D}")
-        if frame_mask.shape != frames.shape[:-1]:
-            raise ValueError(
-                f"Expected local frame mask {tuple(frames.shape[:-1])}, "
-                f"got {tuple(frame_mask.shape)}"
-            )
-        if frame_confidence.shape != frames.shape[:-1]:
-            raise ValueError(
-                f"Expected local frame confidence {tuple(frames.shape[:-1])}, "
-                f"got {tuple(frame_confidence.shape)}"
-            )
-        if lengths.shape != (B,):
-            raise ValueError(f"Expected sequence lengths [{B}], got {tuple(lengths.shape)}")
-
-        device = frames.device
-        cpu_lengths = lengths.detach().to(device="cpu", dtype=torch.long)
-        if T <= self.window_size:
-            max_windows = 1
-        else:
-            max_windows = (
-                T - self.window_size + self.window_stride - 1
-            ) // self.window_stride + 1
-
-        window_ids = torch.arange(max_windows)
-        window_starts = window_ids * self.window_stride
-        extra_frames = (cpu_lengths - self.window_size).clamp_min(0)
-        window_counts = torch.where(
-            cpu_lengths <= self.window_size,
-            torch.ones_like(cpu_lengths),
-            (extra_frames + self.window_stride - 1) // self.window_stride + 1,
-        )
-        valid_windows = window_ids.unsqueeze(0) < window_counts.unsqueeze(1)
-        valid_frames = (cpu_lengths.unsqueeze(1) - window_starts.unsqueeze(0)).clamp(
-            min=0,
-            max=self.window_size,
-        )
-        valid_frames = valid_frames * valid_windows
-
-        sample_positions = torch.arange(self.window_samples)
-        if self.window_samples == 1:
-            uniform_offsets = torch.zeros_like(valid_frames).unsqueeze(-1)
-        else:
-            uniform_offsets = (
-                sample_positions.view(1, 1, -1)
-                * (valid_frames.unsqueeze(-1) - 1).clamp_min(0)
-            ) // (self.window_samples - 1)
-        sample_offsets = torch.where(
-            valid_frames.unsqueeze(-1) >= self.window_samples,
-            uniform_offsets,
-            sample_positions.view(1, 1, -1),
-        )
-        sample_counts = valid_frames.clamp(max=self.window_samples)
-        sample_mask = sample_positions.view(1, 1, -1) < sample_counts.unsqueeze(-1)
-        sample_indices = window_starts.view(1, -1, 1) + sample_offsets
-        sample_indices = sample_indices.clamp(max=T - 1).to(device, non_blocking=True)
-        sample_mask = sample_mask.to(device, non_blocking=True)
-        valid_windows = valid_windows.to(device, non_blocking=True)
-
-        batch_indices = torch.arange(B, device=device).view(B, 1, 1)
-        sampled_frames = frames[batch_indices, sample_indices]
-        sampled_mask = frame_mask[batch_indices, sample_indices].bool()
-        sampled_mask = sampled_mask & sample_mask.unsqueeze(-1)
-        sampled_confidence = frame_confidence[batch_indices, sample_indices]
-        sampled_confidence = sampled_confidence.to(frames.dtype).clamp(0.0, 1.0)
-        sampled_confidence = sampled_confidence * sampled_mask.to(frames.dtype)
-        sampled_frames = sampled_frames * sampled_mask.unsqueeze(-1).to(frames.dtype)
-
-        sequences = sampled_frames.permute(0, 1, 3, 2, 4).reshape(
-            B * max_windows * P,
-            self.window_samples,
-            D,
-        )
-        sequence_mask = sampled_mask.permute(0, 1, 3, 2).reshape(
-            B * max_windows * P,
-            self.window_samples,
-        )
-        sequence_confidence = sampled_confidence.permute(0, 1, 3, 2).reshape(
-            B * max_windows * P,
-            self.window_samples,
-        )
-        packed_lengths = sample_counts.unsqueeze(-1).expand(B, max_windows, P)
-        packed_lengths = packed_lengths.reshape(-1).clamp_min(1)
-
-        packed = pack_padded_sequence(
-            self.input_norm(sequences),
-            packed_lengths,
-            batch_first=True,
-            enforce_sorted=False,
-        )
-        packed_output, _ = self.lstm(packed)
-        sequence_output, _ = pad_packed_sequence(
-            packed_output,
-            batch_first=True,
-            total_length=self.window_samples,
-        )
-        sequence_output = self.output_dropout(sequence_output)
-        sequence_output = sequence_output * sequence_mask.unsqueeze(-1).to(frames.dtype)
-
-        person_window_features, temporal_alpha = self.window_temporal_attention(
-            sequence_output,
-            sequence_mask,
-            confidence=sequence_confidence,
-        )
-        person_window_confidence = torch.sum(
-            temporal_alpha * sequence_confidence,
-            dim=-1,
-        )
-        person_window_features = person_window_features.reshape(
-            B,
-            max_windows,
-            P,
-            self.output_size,
-        )
-        person_window_confidence = person_window_confidence.reshape(B, max_windows, P)
-        temporal_alpha = temporal_alpha.reshape(
-            B,
-            max_windows,
-            P,
-            self.window_samples,
-        )
-
-        valid_people = sequence_mask.any(dim=-1).reshape(B, max_windows, P)
-        person_weights = person_window_confidence * valid_people.to(frames.dtype)
-        person_weight_sum = person_weights.sum(dim=-1, keepdim=True)
-        normalized_person_weights = person_weights / person_weight_sum.clamp_min(1e-6)
-        window_features = torch.sum(
-            person_window_features * normalized_person_weights.unsqueeze(-1),
-            dim=2,
-        )
-        window_mask = valid_people.any(dim=-1) & valid_windows
-        window_confidence = person_weight_sum.squeeze(-1) / valid_people.sum(
-            dim=-1
-        ).clamp_min(1).to(frames.dtype)
-
-        local_feature, window_alpha = self.window_attention(
-            window_features,
-            window_mask,
-            confidence=window_confidence,
-        )
-        return local_feature, temporal_alpha, window_alpha
 
 
 class GatedLateFusion(nn.Module):
@@ -891,7 +745,7 @@ class GatedLateFusion(nn.Module):
         global_feature: torch.Tensor,
         local_feature: torch.Tensor,
         has_interaction: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         indicator = has_interaction.to(global_feature.dtype).unsqueeze(1)
         normalized_global = self.global_norm(global_feature)
         normalized_local = self.local_norm(local_feature)
@@ -899,7 +753,7 @@ class GatedLateFusion(nn.Module):
             self.gate(torch.cat([normalized_global, normalized_local, indicator], dim=1))
         )
         fused = torch.cat([global_feature, gate * local_feature, indicator], dim=1)
-        return fused, gate
+        return fused
 
 
 class DualPathLocalSemanticBiLSTMClassifier(nn.Module):
@@ -908,7 +762,7 @@ class DualPathLocalSemanticBiLSTMClassifier(nn.Module):
 
     Pipeline:
         Four global streams -> frame fusion -> Bi-LSTM -> temporal attention
-        Local relations -> cross-attention -> sliding-window Bi-LSTM -> window attention
+        Local semantic relations -> cross-attention -> temporal convolutions -> temporal attention
         Global and gated local sequence features -> classifier
     """
 
@@ -925,11 +779,7 @@ class DualPathLocalSemanticBiLSTMClassifier(nn.Module):
         local_d_model: int = 64,
         local_attn_nhead: int = 4,
         local_ffn_dim: int = 128,
-        local_lstm_hidden_size: int = 32,
-        local_lstm_num_layers: int = 1,
-        local_window_size: int = 64,
-        local_window_stride: int = 32,
-        local_window_samples: int = 32,
+        local_temporal_kernels: Sequence[int] = (3, 5, 9),
     ) -> None:
         super().__init__()
 
@@ -1039,26 +889,25 @@ class DualPathLocalSemanticBiLSTMClassifier(nn.Module):
             ffn_dim=local_ffn_dim,
             dropout=dropout,
         )
+        self.local_temporal_encoder = MultiScaleLocalTemporalEncoder(
+            d_model=self.local_d_model,
+            kernel_sizes=local_temporal_kernels,
+            dropout=dropout,
+        )
         self.local_relation_pooling = LocalRelationAttentionPooling(
             d_model=self.local_d_model,
             dropout=dropout,
         )
-        self.local_window_encoder = SlidingWindowLocalBiLSTM(
-            input_size=self.local_d_model,
-            hidden_size=local_lstm_hidden_size,
-            num_layers=local_lstm_num_layers,
-            window_size=local_window_size,
-            window_stride=local_window_stride,
-            window_samples=local_window_samples,
-            dropout=dropout,
+        self.local_temporal_attention = TemporalAttention(
+            hidden_size=self.local_d_model,
+            attn_size=self.local_d_model,
         )
-        local_temporal_dim = self.local_window_encoder.output_size
         self.late_fusion = GatedLateFusion(
             global_dim=temporal_dim,
-            local_dim=local_temporal_dim,
+            local_dim=self.local_d_model,
         )
 
-        classifier_input_size = temporal_dim + local_temporal_dim + 1
+        classifier_input_size = temporal_dim + self.local_d_model + 1
         self.classifier = nn.Sequential(
             nn.LayerNorm(classifier_input_size),
             nn.Dropout(dropout),
@@ -1067,8 +916,6 @@ class DualPathLocalSemanticBiLSTMClassifier(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(hidden_size, num_classes),
         )
-
-        self.last_attention: dict[str, torch.Tensor] = {}
 
     @staticmethod
     def _sequence_mask(
@@ -1160,29 +1007,29 @@ class DualPathLocalSemanticBiLSTMClassifier(nn.Module):
             & frame_mask.unsqueeze(-1)
         )
 
-        joint_frame, joint_token_alpha = self.joint_encoder(
+        joint_frame = self.joint_encoder(
             joint_tokens,
             joint_token_mask,
             joint_token_confidence,
         )
-        bone_frame, bone_token_alpha = self.bone_encoder(
+        bone_frame = self.bone_encoder(
             bone_tokens,
             bone_token_mask,
             bone_token_confidence,
         )
-        interaction_frame, interaction_token_alpha = self.interaction_encoder(
+        interaction_frame = self.interaction_encoder(
             interaction,
             interaction_token_mask,
             interaction_token_confidence,
         )
-        orientation_frame, orientation_token_alpha = self.orientation_encoder(
+        orientation_frame = self.orientation_encoder(
             orientation,
             orientation_token_mask,
             orientation_token_confidence,
         )
         orientation_frame_mask = orientation_token_mask.any(dim=-1)
 
-        fused_frame, stream_alpha = self.stream_fusion(
+        fused_frame = self.stream_fusion(
             joint_frame=joint_frame,
             bone_frame=bone_frame,
             interaction_frame=interaction_frame,
@@ -1204,7 +1051,7 @@ class DualPathLocalSemanticBiLSTMClassifier(nn.Module):
         )
         global_sequence = self.global_frame_projection(global_sequence)
 
-        global_feature, global_temporal_alpha = self.global_temporal_encoder(
+        global_feature = self.global_temporal_encoder(
             global_sequence,
             lengths=lengths,
             frame_mask=frame_mask,
@@ -1229,46 +1076,27 @@ class DualPathLocalSemanticBiLSTMClassifier(nn.Module):
             joint_confidence=geometry_confidence,
             person_mask=local_person_mask,
         )
-        (
-            local_person_frame,
-            local_relation_alpha,
-            local_person_frame_confidence,
-        ) = self.local_relation_pooling(
+        local_tokens = self.local_temporal_encoder(
+            local_tokens,
+            local_relation_mask,
+        )
+        local_frame, local_frame_confidence = self.local_relation_pooling(
             local_tokens,
             local_relation_mask,
             local_relation_confidence,
         )
-        local_person_frame_mask = local_relation_mask.any(dim=-1)
-        local_person_frame_mask = local_person_frame_mask & frame_mask.unsqueeze(-1)
-        (
-            local_feature,
-            local_window_temporal_alpha,
-            local_window_alpha,
-        ) = self.local_window_encoder(
-            local_person_frame,
-            local_person_frame_mask,
-            local_person_frame_confidence,
-            lengths,
+        local_frame_mask = local_relation_mask.flatten(2).any(dim=-1) & frame_mask
+        local_feature = self.local_temporal_attention(
+            local_frame,
+            local_frame_mask,
+            confidence=local_frame_confidence,
         )
 
         has_interaction = (interaction_mask & frame_mask).any(dim=1)
-        classifier_input, fusion_gate = self.late_fusion(
+        classifier_input = self.late_fusion(
             global_feature,
             local_feature,
             has_interaction,
         )
-
-        self.last_attention = {
-            "joint_token_alpha": joint_token_alpha.detach(),
-            "bone_token_alpha": bone_token_alpha.detach(),
-            "interaction_token_alpha": interaction_token_alpha.detach(),
-            "orientation_token_alpha": orientation_token_alpha.detach(),
-            "stream_alpha": stream_alpha.detach(),
-            "global_temporal_alpha": global_temporal_alpha.detach(),
-            "local_relation_alpha": local_relation_alpha.detach(),
-            "local_window_temporal_alpha": local_window_temporal_alpha.detach(),
-            "local_window_alpha": local_window_alpha.detach(),
-            "fusion_gate": fusion_gate.detach(),
-        }
 
         return self.classifier(classifier_input)

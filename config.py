@@ -1,12 +1,11 @@
 from pathlib import Path
-from typing import Any
 
 SEED = 42
 DEVICE = "cpu"
 
 PROTOCOL = "ntu120_xset"  # "ntu120_xsub" or "ntu120_xset"
-MODEL_VERSION = "v4.2"
-DATA_VERSION = "v3.6"
+MODEL_VERSION = "v4.5"
+DATA_VERSION = "v4.5"
 
 CONFIG = {
     # Dataset paths.
@@ -50,20 +49,19 @@ CONFIG = {
     "local_d_model": 64,
     "local_attn_nhead": 4,
     "local_ffn_dim": 128,
-    "local_lstm_hidden_size": 32,
-    "local_lstm_num_layers": 1,
-    "local_window_size": 64,
-    "local_window_stride": 32,
-    "local_window_samples": 32,
+    "local_temporal_kernels": (3, 5, 9),
 
     # Training settings.
     "lr": 1e-3,
     "weight_decay": 1e-4,
     "num_epochs": 100,
     "early_stopping_patience": 6,
-    "val_fraction": 0.10,
     "val_seed": SEED,
     "use_standardization": True,
+    "cross_validation_folds": 4,
+    "fold_search_candidates": 4096,
+    "interaction_yaw_augmentation_degrees": 30.0,
+    "interaction_pitch_augmentation_degrees": 15.0,
 
     # Scheduler settings.
     "scheduler_type": "plateau",
@@ -81,15 +79,6 @@ CONFIG = {
     "save_dir": f"./outputs_{MODEL_VERSION}",
     "use_tqdm": True,
 }
-
-
-def ensure_output_dirs(config: dict[str, Any]) -> None:
-    """Create output folders."""
-    base_dir = Path(config["save_dir"])
-    base_dir.mkdir(parents=True, exist_ok=True)
-    (base_dir / "Xsub").mkdir(parents=True, exist_ok=True)
-    (base_dir / "Xset").mkdir(parents=True, exist_ok=True)
-
 
 def get_protocol_output_dir(save_dir: str, protocol: str) -> Path:
     """Return the output folder for the protocol."""

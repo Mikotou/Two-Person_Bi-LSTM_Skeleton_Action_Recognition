@@ -1,9 +1,7 @@
 import random
 from collections.abc import Sequence
-from itertools import combinations
-from math import comb
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import numpy as np
 import torch
@@ -28,7 +26,7 @@ def safe_torch_load(path: str | Path, map_location: str | torch.device = "cpu") 
 
 def load_preprocessed_metadata(
     dataset_root: str,
-) -> tuple[dict[str, Any], list[int], list[int], dict[int, int], dict[int, int], int, str]:
+) -> dict[str, Any]:
     """Load sharded dataset metadata."""
     root = Path(dataset_root)
     split_meta_path = root / "split_meta.pt"
@@ -42,81 +40,110 @@ def load_preprocessed_metadata(
     if meta.get("storage_format") != "sharded_blocks":
         raise ValueError("This optimized project only supports sharded_blocks.")
 
-    meta["shard_cache_size"] = int(meta.get("shard_cache_size", 2))
+    return meta
+
+
+class ValidationFold(TypedDict):
+    fold: int
+    train_indices: list[int]
+    val_indices: list[int]
+    val_group_ids: list[int]
+
+
+def _candidate_partition_score(
+    group_class_counts: np.ndarray,
+    group_sizes: np.ndarray,
+    total_class_counts: np.ndarray,
+    partition: tuple[tuple[int, ...], ...],
+) -> tuple:
+    active_classes = total_class_counts > 0
+    total_samples = int(group_sizes.sum())
+    target_fraction = 1.0 / len(partition)
+    missing_train = 0
+    missing_val = 0
+    sample_deviation = []
+    class_deviation = []
+    for selected_rows in partition:
+        row_ids = list(selected_rows)
+        val_class_counts = group_class_counts[row_ids].sum(axis=0)
+        train_class_counts = total_class_counts - val_class_counts
+        class_ratios = val_class_counts[active_classes] / total_class_counts[active_classes]
+        missing_train += int(np.count_nonzero(train_class_counts[active_classes] == 0))
+        missing_val += int(np.count_nonzero(val_class_counts[active_classes] == 0))
+        sample_deviation.append(
+            abs(group_sizes[row_ids].sum() / total_samples - target_fraction)
+        )
+        class_deviation.append(float(np.mean(abs(class_ratios - target_fraction))))
     return (
-        meta,
-        meta["train_indices"],
-        meta["test_indices"],
-        meta["action_to_class"],
-        meta["class_to_action"],
-        meta["num_classes"],
-        meta["protocol"],
+        missing_train,
+        missing_val,
+        float(max(sample_deviation)),
+        float(np.mean(class_deviation)),
+        partition,
     )
 
 
-def _select_validation_groups(
+def _select_group_folds(
     labels: np.ndarray,
     groups: np.ndarray,
-    val_fraction: float,
+    num_folds: int,
     seed: int,
-) -> np.ndarray:
+    search_candidates: int,
+) -> list[np.ndarray]:
     unique_groups, group_rows = np.unique(groups, return_inverse=True)
-    if len(unique_groups) < 2:
-        raise ValueError("At least two training groups are required.")
+    if num_folds < 2:
+        raise ValueError("cross_validation_folds must be at least 2.")
+    if len(unique_groups) < num_folds:
+        raise ValueError(
+            f"Need at least {num_folds} training groups, got {len(unique_groups)}."
+        )
+    if search_candidates <= 0:
+        raise ValueError("fold_search_candidates must be positive.")
 
-    num_val_groups = int(round(len(unique_groups) * val_fraction))
-    num_val_groups = max(1, min(num_val_groups, len(unique_groups) - 1))
-
+    rng = np.random.default_rng(seed)
     num_classes = int(labels.max()) + 1
     group_class_counts = np.zeros((len(unique_groups), num_classes), dtype=np.int64)
     np.add.at(group_class_counts, (group_rows, labels), 1)
     group_sizes = np.bincount(group_rows, minlength=len(unique_groups))
-    group_to_row = {int(group_id): row for row, group_id in enumerate(unique_groups)}
     total_class_counts = group_class_counts.sum(axis=0)
-    active_classes = total_class_counts > 0
-    candidate_count = comb(len(unique_groups), num_val_groups)
+    candidates: set[tuple[tuple[int, ...], ...]] = set()
 
-    if candidate_count <= 10000:
-        candidates = combinations(unique_groups.tolist(), num_val_groups)
-    else:
-        rng = np.random.default_rng(seed)
-        candidate_set = set()
-        while len(candidate_set) < min(4096, candidate_count):
-            selected = rng.choice(unique_groups, size=num_val_groups, replace=False)
-            candidate_set.add(tuple(sorted(int(value) for value in selected)))
-        candidates = sorted(candidate_set)
-
-    best_score = None
-    best_groups = None
-    for candidate in candidates:
-        selected_rows = [group_to_row[int(group_id)] for group_id in candidate]
-        val_class_counts = group_class_counts[selected_rows].sum(axis=0)
-        train_class_counts = total_class_counts - val_class_counts
-        class_ratios = val_class_counts[active_classes] / total_class_counts[active_classes]
-        val_sample_fraction = group_sizes[selected_rows].sum() / len(labels)
-        score = (
-            int(np.count_nonzero(train_class_counts[active_classes] == 0)),
-            int(np.count_nonzero(val_class_counts[active_classes] == 0)),
-            float(abs(val_sample_fraction - val_fraction)),
-            float(np.mean(abs(class_ratios - val_fraction))),
-            tuple(int(value) for value in candidate),
+    def add_candidate(order: np.ndarray) -> None:
+        folds = tuple(
+            sorted(
+                tuple(sorted(int(row) for row in fold))
+                for fold in np.array_split(order, num_folds)
+            )
         )
-        if best_score is None or score < best_score:
-            best_score = score
-            best_groups = candidate
+        candidates.add(folds)
 
-    return np.asarray(best_groups, dtype=np.int64)
+    add_candidate(np.arange(len(unique_groups), dtype=np.int64))
+    target_candidates = max(1, int(search_candidates))
+    attempts = 0
+    while len(candidates) < target_candidates and attempts < target_candidates * 4:
+        add_candidate(rng.permutation(len(unique_groups)))
+        attempts += 1
+
+    best_partition = min(
+        candidates,
+        key=lambda partition: _candidate_partition_score(
+            group_class_counts,
+            group_sizes,
+            total_class_counts,
+            partition,
+        ),
+    )
+    return [unique_groups[list(rows)] for rows in best_partition]
 
 
-def protocol_group_train_val_split(
+def protocol_group_kfold_splits(
     dataset_obj: dict[str, Any],
     train_indices: Sequence[int],
-    val_fraction: float = 0.10,
+    num_folds: int = 4,
     seed: int = 42,
-) -> tuple[list[int], list[int], str, list[int]]:
-    """Split official training data by setup for Xset and subject for Xsub."""
-    if not 0.0 < val_fraction < 1.0:
-        raise ValueError(f"val_fraction should be in (0, 1), got {val_fraction}")
+    search_candidates: int = 4096,
+) -> tuple[list[ValidationFold], str]:
+    """Build disjoint protocol-aware validation folds inside official training data."""
 
     protocol = str(dataset_obj["protocol"]).lower()
     if protocol == "ntu120_xset":
@@ -137,16 +164,36 @@ def protocol_group_train_val_split(
         [int(group_values[int(idx)]) for idx in indices],
         dtype=np.int64,
     )
-    val_groups = _select_validation_groups(labels, groups, val_fraction, seed)
-    val_mask = np.isin(groups, val_groups)
+    group_folds = _select_group_folds(
+        labels=labels,
+        groups=groups,
+        num_folds=num_folds,
+        seed=seed,
+        search_candidates=search_candidates,
+    )
+    folds: list[ValidationFold] = []
+    for fold_idx, val_groups in enumerate(group_folds, start=1):
+        val_mask = np.isin(groups, val_groups)
+        fold_train_indices = indices[~val_mask].tolist()
+        fold_val_indices = indices[val_mask].tolist()
+        rng = np.random.default_rng(seed + fold_idx)
+        rng.shuffle(fold_train_indices)
+        rng.shuffle(fold_val_indices)
+        folds.append({
+            "fold": fold_idx,
+            "train_indices": fold_train_indices,
+            "val_indices": fold_val_indices,
+            "val_group_ids": sorted(int(value) for value in val_groups),
+        })
 
-    new_train_indices = indices[~val_mask].tolist()
-    val_indices = indices[val_mask].tolist()
-    rng = np.random.default_rng(seed)
-    rng.shuffle(new_train_indices)
-    rng.shuffle(val_indices)
-
-    return new_train_indices, val_indices, group_name, val_groups.tolist()
+    assigned_groups = sorted(
+        group_id
+        for fold in folds
+        for group_id in fold["val_group_ids"]
+    )
+    if assigned_groups != sorted(int(value) for value in np.unique(groups)):
+        raise RuntimeError("Validation folds do not cover each training group exactly once.")
+    return folds, group_name
 
 
 def worker_init_fn(worker_id: int, seed: int, num_threads: int = 1) -> None:

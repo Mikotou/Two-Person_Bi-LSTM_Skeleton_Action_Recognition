@@ -131,7 +131,10 @@ class NTUPTDataset(Dataset):
         label = int(block["labels"][local_idx].item())
         return x, length, label
 
-    def __getitem__(self, pos: int) -> tuple[dict[str, torch.Tensor], int, int]:
+    def __getitem__(
+        self,
+        pos: int,
+    ) -> tuple[dict[str, torch.Tensor], int, int, int]:
         sample_index = int(self.indices[pos])
         shard_idx, local_idx = self.index_map[sample_index]
         block = self._load_shard(int(shard_idx))
@@ -150,7 +153,7 @@ class NTUPTDataset(Dataset):
         if x["orientation_mask"].shape[1:] != (ORIENTATION_TOKENS,):
             raise ValueError(f"Bad orientation mask shape: {tuple(x['orientation_mask'].shape)}")
 
-        return x, length, label
+        return x, length, label, sample_index
 
 
 def _empty_stats(channels: int) -> dict[str, torch.Tensor | int]:
@@ -322,10 +325,10 @@ def compute_stream_standardization_stats(
 
 
 def collate_fn(
-    batch: Sequence[tuple[dict[str, torch.Tensor], int, int]],
-) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
+    batch: Sequence[tuple[dict[str, torch.Tensor], int, int, int]],
+) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pad variable-length samples after loading a batch."""
-    samples, lengths, labels = zip(*batch)
+    samples, lengths, labels, sample_indices = zip(*batch)
     padded = {
         "joint": pad_sequence([s["joint"] for s in samples], batch_first=True, padding_value=0.0),
         "bone": pad_sequence([s["bone"] for s in samples], batch_first=True, padding_value=0.0),
@@ -348,7 +351,12 @@ def collate_fn(
             padding_value=False,
         ),
     }
-    return padded, torch.tensor(lengths, dtype=torch.long), torch.tensor(labels, dtype=torch.long)
+    return (
+        padded,
+        torch.tensor(lengths, dtype=torch.long),
+        torch.tensor(labels, dtype=torch.long),
+        torch.tensor(sample_indices, dtype=torch.long),
+    )
 
 
 class LengthBucketBatchSampler(BatchSampler):
