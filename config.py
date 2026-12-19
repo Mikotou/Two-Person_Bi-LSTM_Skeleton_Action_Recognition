@@ -6,6 +6,7 @@ DEVICE = "cpu"
 PROTOCOL = "ntu120_xset"  # "ntu120_xsub" or "ntu120_xset"
 MODEL_VERSION = "v4.5"
 DATA_VERSION = "v4.5"
+PREPROCESS_ROOT = "./ntu_preprocessed"
 
 CONFIG = {
     # Dataset paths.
@@ -13,8 +14,8 @@ CONFIG = {
     "model_version": MODEL_VERSION,
     "data_version": DATA_VERSION,
     "raw_root": r"./skeleton_data",
-    "preprocess_save_root": r"./ntu_preprocessed",
-    "dataset_root": f"./ntu_preprocessed/{PROTOCOL}_{DATA_VERSION}",
+    "preprocess_save_root": PREPROCESS_ROOT,
+    "dataset_root": f"{PREPROCESS_ROOT}/{PROTOCOL}_{DATA_VERSION}",
     "missing_file": r"./NTU_RGBD120_samples_with_missing_skeletons.txt",
 
     "preprocess_shard_size": 4096,
@@ -79,6 +80,14 @@ CONFIG = {
     "save_dir": f"./outputs_{MODEL_VERSION}",
     "use_tqdm": True,
 }
+
+TQDM_STYLE = {
+    "dynamic_ncols": True,
+    "ascii": " \u2501",
+    "colour": "green",
+    "bar_format": "{desc} {n_fmt}/{total_fmt} {bar:28} {elapsed}<{remaining} {rate_inv_fmt}{postfix}",
+}
+
 
 def get_protocol_output_dir(save_dir: str, protocol: str) -> Path:
     """Return the output folder for the protocol."""

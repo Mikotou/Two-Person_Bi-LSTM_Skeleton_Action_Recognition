@@ -3,13 +3,14 @@ import os
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import torch
 from tqdm.auto import tqdm
 
 from bone_feature import build_bone_stream
-from config import CONFIG
+from config import CONFIG, TQDM_STYLE
 from feature_utils import compute_velocity, two_person_valid_mask
 from interaction_feature import build_interaction_stream, build_orientation_stream
 from joint_feature import build_joint_stream
@@ -39,13 +40,6 @@ BONE_DIM = 8           # vector 3 + length 1 + velocity 3 + adjacent cosine 1
 INTERACTION_DIM = 8    # relation 3 + distance 1 + velocity 3 + extra 1
 ORIENTATION_TOKENS = 4
 ORIENTATION_DIM = 4
-
-TQDM_STYLE = {
-    "dynamic_ncols": True,
-    "ascii": " \u2501",
-    "colour": "green",
-    "bar_format": "{desc} {n_fmt}/{total_fmt} {bar:28} {elapsed}<{remaining} {rate_inv_fmt}{postfix}",
-}
 
 
 def available_cpu_count() -> int:
@@ -237,11 +231,14 @@ def save_shard(samples: list[dict[str, Any]], shard_root: Path, shard_idx: int) 
 def prepare_official_dataset() -> None:
     """Create split_meta.pt and shard files."""
     output_root = SAVE_ROOT / f"{PROTOCOL}_{DATA_VERSION}"
-    shard_root = output_root / "shards"
-
-    if output_root.exists():
-        shutil.rmtree(output_root)
-    shard_root.mkdir(parents=True, exist_ok=True)
+    if PROTOCOL not in ("ntu120_xset", "ntu120_xsub"):
+        raise ValueError(f"Unsupported protocol: {PROTOCOL}")
+    if output_root.resolve() != SAVE_ROOT.resolve() / output_root.name:
+        raise ValueError(f"Invalid cache directory: {output_root}")
+    if output_root.exists() and not output_root.is_dir():
+        raise NotADirectoryError(output_root)
+    if RAW_ROOT.resolve().is_relative_to(output_root.resolve()):
+        raise ValueError("The raw skeleton directory cannot be inside the cache.")
 
     all_files = sorted(RAW_ROOT.rglob("*.skeleton"))
     missing_names = load_missing_names(MISSING_FILE) if MISSING_FILE else set()
@@ -254,9 +251,28 @@ def prepare_official_dataset() -> None:
     if not all_files:
         raise RuntimeError(f"No .skeleton files found in {RAW_ROOT}")
 
+    SAVE_ROOT.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=SAVE_ROOT) as tmp:
+        staged = Path(tmp)
+        _write_dataset(all_files, staged)
+        if output_root.exists():
+            previous = staged.with_name(staged.name + ".old")
+            output_root.rename(previous)
+            try:
+                staged.rename(output_root)
+            except OSError:
+                previous.rename(output_root)
+                raise
+            shutil.rmtree(previous)
+        else:
+            staged.rename(output_root)
+    print(f"Output: {output_root}")
+
+
+def _write_dataset(all_files: list[Path], output_root: Path) -> None:
+    shard_root = output_root / "shards"
     print(f"\nPreparing: {PROTOCOL}")
     print(f"Raw root: {RAW_ROOT}")
-    print(f"Save root: {output_root}")
     print(f"Files: {len(all_files)}")
     worker_count = resolve_num_workers(NUM_WORKERS)
     start_method = resolve_start_method(START_METHOD)
@@ -268,14 +284,9 @@ def prepare_official_dataset() -> None:
         f"start: {start_method}"
     )
     print(
-        "Saved: large blocks with joint, bone, interaction, confidence, masks, "
-        "labels, setup/subject IDs, split indices"
-    )
-    print(
         f"Feature dims: joint={JOINT_DIM}, bone={BONE_DIM}, "
         f"interaction={INTERACTION_DIM}, orientation={ORIENTATION_DIM}"
     )
-    print("Not saved: acceleration, raw skeleton, RGB, depth, body metadata, source file names")
 
     action_to_class, class_to_action = build_label_mapping(NUM_CLASSES)
 
@@ -360,6 +371,9 @@ def prepare_official_dataset() -> None:
             results = iter_parallel_results(pool, all_files, worker_count)
             consume_results(results)
 
+    if not sample_labels:
+        reason = bad_files[0] if bad_files else "No action IDs in the range 1-120."
+        raise RuntimeError(f"No usable skeletons in {RAW_ROOT}. {reason}")
     flush()
 
     split_meta = {
@@ -403,12 +417,10 @@ def prepare_official_dataset() -> None:
     if bad_files:
         (output_root / "bad_files.txt").write_text("\n".join(bad_files), encoding="utf-8")
 
-    print("\nDone.")
     print(f"Total samples: {len(sample_labels)}")
     print(f"Train/Test: {len(train_indices)} / {len(test_indices)}")
     print(f"Total frames: {total_frames}")
     print(f"Bad files: {len(bad_files)}")
-    print(f"Output: {output_root}")
 
 
 if __name__ == "__main__":

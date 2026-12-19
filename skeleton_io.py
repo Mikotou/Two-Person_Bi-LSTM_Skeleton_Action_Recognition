@@ -58,10 +58,6 @@ def load_missing_names(missing_file: Path | None) -> set[str]:
     if missing_file is None:
         return set()
 
-    missing_file = Path(missing_file)
-    if not missing_file.exists():
-        return set()
-
     with open(missing_file, "r", encoding="utf-8") as f:
         return {Path(line.strip()).stem for line in f if line.strip()}
 

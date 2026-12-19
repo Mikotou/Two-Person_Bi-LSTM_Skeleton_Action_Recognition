@@ -9,14 +9,9 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import BatchSampler, DataLoader, Dataset
 from tqdm.auto import tqdm
 
+from config import TQDM_STYLE
 from data_utils import safe_torch_load
 
-TQDM_STYLE = {
-    "dynamic_ncols": True,
-    "ascii": " \u2501",
-    "colour": "green",
-    "bar_format": "{desc} {n_fmt}/{total_fmt} {bar:28} {elapsed}<{remaining} {rate_inv_fmt}{postfix}",
-}
 ORIENTATION_TOKENS = 4
 
 

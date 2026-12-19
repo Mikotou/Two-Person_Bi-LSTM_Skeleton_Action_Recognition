@@ -8,12 +8,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-TQDM_STYLE = {
-    "dynamic_ncols": True,
-    "ascii": " \u2501",
-    "colour": "green",
-    "bar_format": "{desc} {n_fmt}/{total_fmt} {bar:28} {elapsed}<{remaining} {rate_inv_fmt}{postfix}",
-}
+from config import TQDM_STYLE
 
 
 class ActionGroupAccuracy(TypedDict):
@@ -320,7 +315,6 @@ def _build_scheduler(
     scheduler_min_lr: float,
 ) -> torch.optim.lr_scheduler.ReduceLROnPlateau | None:
     scheduler_type = scheduler_type.lower().strip()
-    scheduler_monitor = scheduler_monitor.lower().strip()
     if scheduler_type in ("none", "off", ""):
         return None
     if scheduler_type != "plateau":
@@ -376,6 +370,7 @@ def fit_validation_fold(
         lr=lr,
         weight_decay=weight_decay,
     )
+    scheduler_monitor = scheduler_monitor.lower().strip()
     scheduler = _build_scheduler(
         optimizer,
         scheduler_type,

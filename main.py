@@ -78,6 +78,11 @@ def build_loader(
 
 
 def validate_dataset_schema(dataset_obj: dict[str, Any]) -> None:
+    if dataset_obj["protocol"] != CONFIG["protocol"]:
+        raise ValueError(
+            f"Expected {CONFIG['protocol']} data, got {dataset_obj['protocol']}. "
+            "Check PROTOCOL and PREPROCESS_ROOT in config.py."
+        )
     feature_shapes = dataset_obj["feature_shapes"]
     actual = (
         int(feature_shapes["joint"][-1]),
@@ -90,7 +95,7 @@ def validate_dataset_schema(dataset_obj: dict[str, Any]) -> None:
     expected = (6, 8, 51, 8, 4, 4)
     if actual != expected:
         raise ValueError(
-            f"V4.5 expects joint/bone/interaction/orientation schema {expected}, "
+            f"Expected joint/bone/interaction/orientation dimensions {expected}, "
             f"but got {actual}. Run python data_preprocess.py again."
         )
     if dataset_obj.get("data_version") != CONFIG["data_version"]:
@@ -100,14 +105,14 @@ def validate_dataset_schema(dataset_obj: dict[str, Any]) -> None:
         )
     if dataset_obj.get("joint_coordinate_system") != "sequence_body_canonical":
         raise ValueError(
-            "V4.5 requires sequence-body-canonical joint coordinates. "
+            "Expected joints in sequence-level body coordinates. "
             "Run python data_preprocess.py again."
         )
 
 
 def main() -> None:
     set_seed(SEED)
-    device = "cuda:0" if torch.cuda.is_available() else DEVICE
+    device = "cuda:0" if torch.cuda.is_available() and torch.cuda.device_count() else DEVICE
     print("Current device:", device)
 
     dataset_obj = load_preprocessed_metadata(CONFIG["dataset_root"])
@@ -118,6 +123,8 @@ def main() -> None:
     num_classes = dataset_obj["num_classes"]
     protocol = dataset_obj["protocol"]
     validate_dataset_schema(dataset_obj)
+    if len(official_train_indices) == 0 or len(official_test_indices) == 0:
+        raise ValueError("Both the training and test splits must contain samples.")
     dataset_obj["shard_cache_size"] = int(CONFIG.get("shard_cache_size", 2))
     if CONFIG.get("preload_shards", True):
         preload_all_shards(dataset_obj, show_progress=CONFIG.get("use_tqdm", True))

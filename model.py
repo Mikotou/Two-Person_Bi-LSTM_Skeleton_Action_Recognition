@@ -26,6 +26,10 @@ def _validate_attention_dimensions(d_model: int, num_heads: int) -> None:
         )
 
 
+def _key_padding_mask(valid: torch.Tensor) -> torch.Tensor:
+    return ~valid & valid.any(dim=1, keepdim=True)
+
+
 def _masked_attention_pool(
     weighted_features: torch.Tensor,
     scores: torch.Tensor,
@@ -34,14 +38,14 @@ def _masked_attention_pool(
     """Pool valid positions with normalized attention scores."""
     valid_mask = valid_mask.bool()
     has_valid = valid_mask.any(dim=1)
-    masked_scores = scores.masked_fill(~valid_mask, -1e9)
+    masked_scores = scores.masked_fill(~valid_mask, float("-inf"))
     masked_scores = torch.where(
         has_valid.unsqueeze(1),
         masked_scores,
         torch.zeros_like(masked_scores),
     )
 
-    weights = torch.softmax(masked_scores, dim=1) * valid_mask.float()
+    weights = torch.softmax(masked_scores, dim=1) * valid_mask
     weights = weights / weights.sum(dim=1, keepdim=True).clamp_min(1e-6)
 
     pooled = torch.sum(weighted_features * weights.unsqueeze(-1), dim=1)
@@ -84,21 +88,6 @@ class TemporalAttention(nn.Module):
 
 
 class SelfAttentionPooling(nn.Module):
-    """
-    token self-attention + attention pooling.
-
-    Applied independently to each frame:
-        input:  [B, T, N, C]
-        output: [B, T, D]
-
-    It includes token identity embeddings:
-    - absolute token embedding: distinguishes token positions in a stream;
-    - local id embedding: distinguishes joint/bone/relation index;
-    - person embedding: distinguishes person-1 and person-2 tokens;
-    - type embedding: distinguishes root/joint/bone interaction relation types.
-
-    """
-
     def __init__(
         self,
         in_channels: int,
@@ -221,24 +210,16 @@ class SelfAttentionPooling(nn.Module):
         flat_tokens = tokens.reshape(B * T, N, C)
         flat_confidence = token_confidence.reshape(B * T, N)
         flat_mask = token_mask.reshape(B * T, N) & (flat_confidence > 0.0)
-        flat_has_valid = flat_mask.any(dim=1)  # [B*T]
 
         x = self.input_proj(flat_tokens)
         x = self._add_token_identity_embeddings(x)
         x = x * flat_confidence.unsqueeze(-1)
 
-        # MultiheadAttention treats True in key_padding_mask as invalid.
-        # It can produce NaN when all tokens are masked. For empty rows,
-        # temporarily unmask all tokens and zero the output after pooling.
-        key_padding_mask = ~flat_mask
-        key_padding_mask = key_padding_mask.clone()
-        key_padding_mask[~flat_has_valid] = False
-
         attn_out, _ = self.self_attn(
             x,
             x,
             x,
-            key_padding_mask=key_padding_mask,
+            key_padding_mask=_key_padding_mask(flat_mask),
             need_weights=False,
         )
 
@@ -312,7 +293,6 @@ class OrientationSelfAttentionPooling(nn.Module):
         token_confidence = token_confidence.to(tokens.dtype).clamp(0.0, 1.0)
         flat_confidence = token_confidence.reshape(B * T, N)
         flat_mask = token_mask.reshape(B * T, N) & (flat_confidence > 0.0)
-        flat_has_valid = flat_mask.any(dim=1)
 
         x = torch.stack(
             [
@@ -323,15 +303,11 @@ class OrientationSelfAttentionPooling(nn.Module):
         ).reshape(B * T, N, self.d_model)
         x = x * flat_confidence.unsqueeze(-1)
 
-        key_padding_mask = ~flat_mask
-        key_padding_mask = key_padding_mask.clone()
-        key_padding_mask[~flat_has_valid] = False
-
         attn_out, _ = self.self_attn(
             x,
             x,
             x,
-            key_padding_mask=key_padding_mask,
+            key_padding_mask=_key_padding_mask(flat_mask),
             need_weights=False,
         )
         x = self.norm(x + self.dropout(attn_out))
@@ -407,17 +383,12 @@ class StreamSelfAttentionFusion(nn.Module):
             dim=2,
         )
         flat_mask = stream_mask.reshape(B * T, 4)
-        flat_has_valid = flat_mask.any(dim=1)
-
-        key_padding_mask = ~flat_mask
-        key_padding_mask = key_padding_mask.clone()
-        key_padding_mask[~flat_has_valid] = False
 
         attn_out, _ = self.self_attn(
             flat_streams,
             flat_streams,
             flat_streams,
-            key_padding_mask=key_padding_mask,
+            key_padding_mask=_key_padding_mask(flat_mask),
             need_weights=False,
         )
         x = self.norm(flat_streams + self.dropout(attn_out))
@@ -603,16 +574,12 @@ class LocalSemanticCrossAttention(nn.Module):
         flat_query = query.reshape(B * T * P, R, self.d_model)
         flat_joint = joint_context.reshape(B * T * P, self.num_joints, self.d_model)
         flat_joint_mask = joint_mask.reshape(B * T * P, self.num_joints)
-        flat_has_joint = flat_joint_mask.any(dim=1)
-        key_padding_mask = ~flat_joint_mask
-        key_padding_mask = key_padding_mask.clone()
-        key_padding_mask[~flat_has_joint] = False
 
         attended, _ = self.cross_attention(
             flat_query,
             flat_joint,
             flat_joint,
-            key_padding_mask=key_padding_mask,
+            key_padding_mask=_key_padding_mask(flat_joint_mask),
             need_weights=False,
         )
         encoded = self.attention_norm(flat_query + self.dropout(attended))
@@ -757,15 +724,6 @@ class GatedLateFusion(nn.Module):
 
 
 class DualPathLocalSemanticBiLSTMClassifier(nn.Module):
-    """
-    Global-local dual-path skeleton action classifier.
-
-    Pipeline:
-        Four global streams -> frame fusion -> Bi-LSTM -> temporal attention
-        Local semantic relations -> cross-attention -> temporal convolutions -> temporal attention
-        Global and gated local sequence features -> classifier
-    """
-
     def __init__(
         self,
         hidden_size: int,
@@ -863,8 +821,6 @@ class DualPathLocalSemanticBiLSTMClassifier(nn.Module):
             dropout=dropout,
         )
 
-        # Concat fusion keeps each stream-specific feature and the stream-attended
-        # fused feature, then projects them back to d_model for the shared Bi-LSTM.
         self.global_frame_projection = nn.Sequential(
             nn.LayerNorm(5 * d_model),
             nn.Linear(5 * d_model, d_model),

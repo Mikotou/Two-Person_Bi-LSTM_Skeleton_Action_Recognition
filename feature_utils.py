@@ -156,17 +156,12 @@ def compute_velocity(x: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
     if x.shape[0] <= 1:
         return velocity
 
-    if valid_mask.ndim == 2:
-        # Whether the speed of frame t is effective depends on whether the same
-        # person is effective in both frame t and frame t-1.
-        valid = valid_mask[1:] & valid_mask[:-1]
-        valid = valid.view(valid.shape[0], valid.shape[1], *([1] * (x.ndim - 2)))
-
-    elif valid_mask.ndim == 1:
-        valid = valid_mask[1:] & valid_mask[:-1]
-        valid = valid.view(valid.shape[0], *([1] * (x.ndim - 1)))
-    else:
+    if valid_mask.ndim not in (1, 2):
         raise ValueError(f"Unsupported valid mask shape: {tuple(valid_mask.shape)}")
+
+    valid = valid_mask[1:] & valid_mask[:-1]
+    while valid.ndim < x.ndim:
+        valid = valid.unsqueeze(-1)
 
     velocity[1:] = torch.where(valid, x[1:] - x[:-1], torch.zeros_like(x[1:]))
     return velocity
